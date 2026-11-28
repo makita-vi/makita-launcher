@@ -16,6 +16,7 @@ pub const APP: &str = "VIctory-7900XTX";
 pub const TITLE_EXE: &str = "game_scarlett_master.exe";
 pub const MANIFEST: &str = "MicrosoftGame.Config";
 pub const SHADERS: &str = "shaders.rpf";
+const D3D_COMPILER: &str = "d3dcompiler_47.dll";
 pub const REQUIRED: [&str; 4] = [TITLE_EXE, MANIFEST, SHADERS, "common.rpf"];
 /// The title version the fork's measurements and fixes are for.
 pub const TESTED_VERSION: &str = "1.0.2.1";
@@ -566,7 +567,7 @@ impl Launch {
             c.env("WINESERVER", proton.dir.join("files/bin/wineserver"));
         }
         let mut overrides = String::from("d3d12,d3d12core,dxgi=n;mscoree,mshtml=");
-        if d.bin.join("d3dcompiler_47.dll").is_file() {
+        if d.bin.join(D3D_COMPILER).is_file() {
             overrides.push_str(";d3dcompiler_47=n");
         }
         c.env("WINEDLLOVERRIDES", overrides);
@@ -587,6 +588,19 @@ impl Launch {
             (vkd3d.join("d3d12.dll"), "d3d12.dll"),
             (vkd3d.join("d3d12core.dll"), "d3d12core.dll"),
         ];
+        // Wine's compiler can omit the root signature Victory needs to
+        // compose the menu and HUD over the game's image.
+        let compiler = [d.state.join("runtime"), d.app.join("proton")]
+            .into_iter()
+            .map(|dir| dir.join(D3D_COMPILER))
+            .find(|path| path.is_file());
+        if let Some(from) = compiler {
+            files.push((from, D3D_COMPILER));
+        } else if let Err(e) = fs::remove_file(d.bin.join(D3D_COMPILER))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("removing stale {D3D_COMPILER}: {e}"));
+        }
         for name in ["libvkd3d-1.dll", "libvkd3d-shader-1.dll", "libvkd3d-utils-1.dll"] {
             files.push((lib.join("vkd3d/x86_64-windows").join(name), name));
         }
@@ -606,7 +620,7 @@ impl Launch {
             let same = match (fs::metadata(&from), fs::metadata(&to)) {
                 (Ok(a), Ok(b)) if a.len() == b.len() && a.modified().ok() <= b.modified().ok() => {
                     // Two Proton builds can have DLLs of the same size and an older timestamp.
-                    !matches!(name, "dxgi.dll" | "d3d12.dll" | "d3d12core.dll" | "libvkd3d-1.dll" | "libvkd3d-shader-1.dll" | "libvkd3d-utils-1.dll")
+                    !matches!(name, D3D_COMPILER | "dxgi.dll" | "d3d12.dll" | "d3d12core.dll" | "libvkd3d-1.dll" | "libvkd3d-shader-1.dll" | "libvkd3d-utils-1.dll")
                         || matches!((fs::read(&from), fs::read(&to)), (Ok(a), Ok(b)) if a == b)
                 }
                 (Err(e), _) => return Err(format!("{} is missing ({e})", from.display())),
@@ -617,13 +631,6 @@ impl Launch {
                 let tmp = d.bin.join(format!("{name}.new"));
                 fs::copy(&from, &tmp).and_then(|_| fs::rename(&tmp, &to)).map_err(|e| format!("copying {name}: {e}"))?;
             }
-        }
-        let fxc = d.state.join("runtime/d3dcompiler_47.dll");
-        let to = d.bin.join("d3dcompiler_47.dll");
-        if fxc.is_file() {
-            let _ = fs::copy(&fxc, &to);
-        } else {
-            let _ = fs::remove_file(&to);
         }
         Ok(())
     }

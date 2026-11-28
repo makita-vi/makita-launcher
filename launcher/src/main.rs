@@ -181,11 +181,18 @@ fn main() -> std::process::ExitCode {
     };
     update::clean(&dirs.app);
     sys::migrate_names();
+    let wayland = cfg!(target_os = "linux")
+        && ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+            .into_iter()
+            .any(|name| std::env::var(name).is_ok_and(|value| !value.is_empty()));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Makita Launcher")
             .with_inner_size([1180.0, 780.0])
             .with_min_inner_size([820.0, 560.0]),
+        // EGL's synchronized swap can block the event loop when a fullscreen
+        // game covers the launcher, leaving Wayland pings unanswered.
+        vsync: !wayland,
         ..Default::default()
     };
     let r = eframe::run_native("Makita Launcher", options, Box::new(move |cc| Ok(Box::new(App::new(cc, dirs, args)))));

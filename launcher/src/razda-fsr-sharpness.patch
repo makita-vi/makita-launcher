@@ -1,0 +1,116 @@
+diff --git i/crates/victory-hle/src/modules/fidelityfx.rs w/crates/victory-hle/src/modules/fidelityfx.rs
+index ae8d99d..968b957 100644
+--- i/crates/victory-hle/src/modules/fidelityfx.rs
++++ w/crates/victory-hle/src/modules/fidelityfx.rs
+@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
+ use std::ffi::{CStr, c_char, c_void};
+ use std::path::Path;
+ use std::ptr::{null, null_mut};
++use std::sync::atomic::{AtomicU8, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock};
+ 
+ use victory_gpu::object::Object;
+@@ -263,6 +264,49 @@ pub fn serving() -> bool {
+     HOST.get().is_some()
+ }
+ 
++const SHARPNESS_DEFAULT: u8 = 11;
++static SHARPNESS: AtomicU8 = AtomicU8::new(SHARPNESS_DEFAULT);
++
++pub(super) fn register_quick_settings() {
++    if serving() {
++        victory_gpu::quick::add_page(Box::new(GraphicsPage));
++    }
++}
++
++struct GraphicsPage;
++
++impl victory_gpu::quick::Page for GraphicsPage {
++    fn title(&self) -> String {
++        "Graphics".into()
++    }
++
++    fn rows(&self) -> Vec<victory_gpu::quick::Row> {
++        let value = match SHARPNESS.load(Ordering::Relaxed) {
++            SHARPNESS_DEFAULT => "Game default".into(),
++            level => format!("{}%", level * 10),
++        };
++        vec![victory_gpu::quick::Row::choice("FSR sharpness", value)]
++    }
++
++    fn step(&self, row: usize, by: i32) -> Option<String> {
++        if row != 0 {
++            return None;
++        }
++        let current = i32::from(SHARPNESS.load(Ordering::Relaxed));
++        let next = (current + by).rem_euclid(i32::from(SHARPNESS_DEFAULT) + 1) as u8;
++        SHARPNESS.store(next, Ordering::Relaxed);
++        Some("APPLIES LIVE".into())
++    }
++}
++
++fn apply_sharpness(settings: &mut [u32; 10], level: u8) {
++    if level != SHARPNESS_DEFAULT {
++        // enableSharpening is a C bool. Leave the rest of the word intact.
++        settings[0] = (settings[0] & !0xff) | u32::from(level != 0);
++        settings[1] = (f32::from(level) / 10.0).to_bits();
++    }
++}
++
+ fn load(dir: &Path) -> Result<(Host, String), String> {
+     use std::os::windows::ffi::OsStrExt;
+     use windows_sys::Win32::System::LibraryLoader::{
+@@ -745,6 +789,7 @@ fn record_dispatch(
+         unsafe { t.GetDesc() }.Format.0
+     }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
+     dispatch.list = list.commands().as_raw();
++    apply_sharpness(&mut dispatch.settings, SHARPNESS.load(Ordering::Relaxed));
+     // SAFETY: the PC dispatch on host objects. The context is live and locked.
+     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
+     if code == OK {
+@@ -774,6 +819,8 @@ fn record_dispatch(
+                     output = ?output_size,
+                     jitter = ?title.jitter,
+                     mv_scale = ?title.motion_scale,
++                    sharpening = dispatch.settings[0] & 0xff != 0,
++                    sharpness = f32::from_bits(dispatch.settings[1]),
+                     frame_ms = f(2),
+                     pre_exp = f(3),
+                     reset = title.settings[4] & 0xff != 0,
+@@ -843,6 +890,24 @@ pub(crate) fn module() -> HleModule {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn sharpness_preserves_the_title_values_by_default_and_overrides_only_rcas() {
++        let mut original = [7; 10];
++        original[0] = 0x12345601;
++        original[1] = 0.25_f32.to_bits();
++        let mut settings = original;
++        apply_sharpness(&mut settings, SHARPNESS_DEFAULT);
++        assert_eq!(settings, original);
++
++        for (level, enabled, strength) in [(0, 0, 0.0_f32), (5, 1, 0.5), (10, 1, 1.0)] {
++            let mut settings = original;
++            apply_sharpness(&mut settings, level);
++            assert_eq!(settings[0], 0x12345600 | enabled);
++            assert_eq!(settings[1], strength.to_bits());
++            assert_eq!(settings[2..], original[2..]);
++        }
++    }
++
+     #[test]
+     fn validates_logical_rectangles_against_the_current_context() {
+         for display in [[1920, 1080], [2560, 1440], [3840, 2160]] {
+diff --git i/crates/victory-hle/src/modules/gameinput/menu.rs w/crates/victory-hle/src/modules/gameinput/menu.rs
+index 4a93222..c614356 100644
+--- i/crates/victory-hle/src/modules/gameinput/menu.rs
++++ w/crates/victory-hle/src/modules/gameinput/menu.rs
+@@ -64,6 +64,7 @@ pub(super) fn register() {
+         victory_gpu::quick::add_page(Box::new(MousePage));
+         victory_gpu::quick::add_page(Box::new(KeysPage { vehicle: false }));
+         victory_gpu::quick::add_page(Box::new(KeysPage { vehicle: true }));
++        crate::modules::fidelityfx::register_quick_settings();
+     });
+ }
+ 

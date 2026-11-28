@@ -177,6 +177,8 @@ pub struct Installed {
     pub engine: Engine,
     pub source: Source,
     pub commit: String,
+    pub commit_time: Option<u64>,
+    pub commit_subject: Option<String>,
     pub features: Features,
 }
 
@@ -198,10 +200,14 @@ impl Installed {
             return None;
         }
         let commit = field("commit")?.to_owned();
+        let commit_details = fs::read_to_string(dir.join("commit.txt")).unwrap_or_default();
+        let mut details = commit_details.lines();
         Some(Self {
             engine: id,
             source,
             commit,
+            commit_time: details.next().and_then(|time| time.parse().ok()).filter(|&time| time != 0),
+            commit_subject: details.next().filter(|subject| !subject.is_empty()).map(str::to_owned),
             features: Features::parse(field("features").unwrap_or("")),
         })
     }
@@ -370,18 +376,27 @@ impl Build<'_> {
         self.command(&mut clone, "Git clone")?;
         source.branch = git_value(&tree, &["symbolic-ref", "--short", "HEAD"])
             .map_err(|_| "The repository did not check out a branch. Enter a branch name instead of a tag.")?;
-        let commit = git_value(&tree, &["rev-parse", "HEAD"])?;
+        let revision = git_value(&tree, &["show", "-s", "--format=%H%n%ct%n%s", "HEAD", "--"])?;
+        let (commit, commit_details) = revision.split_once('\n').ok_or("Could not read the checked-out commit.")?;
         let id = source.id();
         writeln!(self.log, "{}\n{} · {}", source.url, source.branch, commit).map_err(|e| e.to_string())?;
+        if let Some(subject) = commit_details.lines().nth(1) {
+            writeln!(self.log, "{subject}").map_err(|e| e.to_string())?;
+        }
         if !tree.join("Cargo.toml").is_file() {
             return Err("This repository has no Cargo.toml at its root. Choose a branch containing Victory's source.".into());
         }
         let mut features = Features::scan(&tree);
         if tree.join("crates/victory-gpu/src/quick.rs").is_file() {
             self.apply_patch(&tree, &work.join("quick-shortcut.patch"), include_str!("quick-shortcut.patch"), "in-game shortcut preference")?;
-        } else if source.url.trim_end_matches(".git").eq_ignore_ascii_case(engine::RAZDA4A_URL) {
-            features.controls |= self.apply_patch(
+        } else if source.url.trim_end_matches(".git").eq_ignore_ascii_case(engine::RAZDA4A_URL)
+            && self.apply_patch(
                 &tree, &work.join("razda-controls.patch"), include_str!("razda-controls.patch"), "Makita control settings for RAZDA4A",
+            )?
+        {
+            features.controls = true;
+            self.apply_patch(
+                &tree, &work.join("razda-fsr-sharpness.patch"), include_str!("razda-fsr-sharpness.patch"), "live FSR sharpness for RAZDA4A",
             )?;
         }
         tools::toolchain(self, &tree)?;
@@ -446,6 +461,8 @@ impl Build<'_> {
             ),
         )
         .map_err(|e| e.to_string())?;
+        // Keep display metadata separate from build.txt, which keys warm-up.
+        fs::write(staged.join("commit.txt"), commit_details).map_err(|e| e.to_string())?;
         publish(&root.join(id.id()), &staged).map_err(|e| format!("Installing the build: {e}"))?;
         Ok(id)
     }
@@ -660,6 +677,29 @@ mod tests {
             assert!(Source::parse(url, "main").is_err(), "{url}");
         }
         assert!(Source::parse(&main.url, "--upload-pack=wrong").is_err());
+    }
+
+    #[test]
+    fn installed_builds_read_commit_details_when_present() {
+        let state = std::env::temp_dir().join(format!("makita-fork-commit-test-{}", std::process::id()));
+        let source = default_source();
+        let id = source.id();
+        let dir = state.join("forks").join(id.id()).join("current");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("victory.exe"), "").unwrap();
+        fs::write(dir.join("build.txt"), format!("repository {}\nbranch {}\ncommit abc123\n", source.url, source.branch)).unwrap();
+
+        let old = Installed::read(&state, id).unwrap();
+        assert_eq!(old.commit, "abc123");
+        assert_eq!(old.commit_time, None);
+        assert_eq!(old.commit_subject, None);
+
+        fs::write(dir.join("commit.txt"), "1795856313\nFix renderer startup\n").unwrap();
+        let new = Installed::read(&state, id).unwrap();
+        assert_eq!(new.commit, old.commit);
+        assert_eq!(new.commit_time, Some(1795856313));
+        assert_eq!(new.commit_subject.as_deref(), Some("Fix renderer startup"));
+        fs::remove_dir_all(state).unwrap();
     }
 
     #[test]

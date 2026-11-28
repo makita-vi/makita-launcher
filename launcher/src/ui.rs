@@ -564,8 +564,9 @@ impl App {
                 _ => (format!("{}…", task.name()), None),
             };
             ui.label(RichText::new(text).color(TEXT));
-            let bar = egui::ProgressBar::new(fraction.unwrap_or(0.0)).fill(ACCENT).desired_height(4.0).corner_radius(2);
-            ui.add(if fraction.is_none() { bar.animate(true) } else { bar });
+            if let Some(fraction) = fraction {
+                ui.add(egui::ProgressBar::new(fraction).fill(ACCENT).desired_height(4.0).corner_radius(2));
+            }
             return;
         }
         if self.fork_job.is_some() {
@@ -597,9 +598,7 @@ impl App {
         let current = self.cfg.engine;
         let installed = self.dirs.has(current);
         let name = short_text(self.selected_fork().map(|fork| fork.source.name()).unwrap_or_else(|| current.name()), 38);
-        let revision = self.selected_fork().map(|fork| {
-            format!("{} · {}", fork.source.branch, short_commit(&fork.commit))
-        });
+        let revision = self.selected_fork().map(fork_revision);
         let mut chosen = current;
         let title = |ui: &mut egui::Ui, text: &str| {
             ui.label(RichText::new(text).size(30.0).strong().color(TEXT));
@@ -629,6 +628,9 @@ impl App {
             });
             if let Some(revision) = &revision {
                 ui.label(RichText::new(revision).monospace().color(MUTED));
+                if let Some(subject) = self.selected_fork().and_then(|fork| fork.commit_subject.as_deref()) {
+                    ui.label(RichText::new(short_text(subject, 72)).color(MUTED)).on_hover_text(subject);
+                }
             } else if current == Engine::Razda4a {
                 if let Some(preset) = self.razda4a_preset() {
                     ui.label(RichText::new(format!("Preset · {}", preset.title)).color(MUTED));
@@ -644,8 +646,6 @@ impl App {
             title(ui, &format!("Building {}", forks::DEFAULT_NAME));
             let phase = self.fork_notice.as_ref().map_or("Starting…", |(_, text)| text.as_str());
             ui.label(RichText::new(format!("{phase}  ·  compiled on this PC, the first build takes a while.")).color(MUTED));
-            ui.add_space(10.0);
-            ui.add(egui::ProgressBar::new(0.0).animate(true).fill(ACCENT).desired_height(4.0).corner_radius(2));
             ui.add_space(12.0);
             build_log(ui, &forks::log_path(&self.dirs), 150.0);
             ui.add_space(8.0);
@@ -757,10 +757,13 @@ impl App {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.label(RichText::new(fork.source.name()).strong().color(TEXT));
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("{} · {}", fork.source.branch, short_commit(&fork.commit))).monospace().color(MUTED));
+                                ui.label(RichText::new(fork_revision(fork)).monospace().color(MUTED));
                                 let url = fork.source.url.trim_end_matches(".git");
                                 ui.hyperlink_to(RichText::new("repository ↗").size(12.0).color(FAINT), url).on_hover_text(url);
                             });
+                            if let Some(subject) = &fork.commit_subject {
+                                ui.label(RichText::new(short_text(subject, 60)).color(MUTED)).on_hover_text(subject);
+                            }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if self.cfg.engine == fork.engine {
@@ -825,7 +828,6 @@ impl App {
                     }
                 }
                 if let Some(job) = &self.fork_job {
-                    ui.spinner();
                     if ui.button("Cancel build").clicked() {
                         job.cancel();
                     }
@@ -1558,9 +1560,6 @@ impl App {
                 }
             }
             if let Some((level, text)) = &self.prompts_notice {
-                if working {
-                    ui.spinner();
-                }
                 if working || *level == Level::Warn {
                     status_line(ui, *level, text);
                 }
@@ -1643,7 +1642,6 @@ impl App {
                     act = Some(SaveAction::AddFolder);
                 }
                 if searching {
-                    ui.spinner();
                     ui.label(RichText::new("Looking through your folders…").color(MUTED));
                 }
             });
@@ -2091,16 +2089,10 @@ impl App {
                     }
                 }
                 Updater::Installing(_) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(&self.update_note);
-                    });
+                    ui.label(&self.update_note);
                 }
                 Updater::Checking(_) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Checking…");
-                    });
+                    ui.label("Checking…");
                 }
                 _ if !self.update_note.is_empty() => {
                     ui.label(RichText::new(&self.update_note).color(MUTED));
@@ -2213,8 +2205,14 @@ fn short_text(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_owned() } else { s.chars().take(n - 1).collect::<String>() + "…" }
 }
 
-fn short_commit(commit: &str) -> &str {
-    commit.get(..8).unwrap_or(commit)
+fn fork_revision(fork: &forks::Installed) -> String {
+    let hash = fork.commit.get(..8).unwrap_or(&fork.commit);
+    let mut revision = format!("{} · {hash}", fork.source.branch);
+    if let Some(time) = fork.commit_time {
+        revision.push_str(" · ");
+        revision.push_str(&crate::engine::ago(time));
+    }
+    revision
 }
 
 fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool, badge: bool) -> egui::Response {

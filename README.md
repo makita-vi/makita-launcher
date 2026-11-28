@@ -19,7 +19,7 @@ On builds with guided setup, the launcher starts building **RAZDA4A XEN `dev`** 
 2. Select **Clone and build**. The launcher clones the branch and its submodules, compiles it locally, and selects the completed engine.
 3. Choose **Play** to start the selected engine. The readiness check shows which setup and warm-up steps are due.
 
-**Forks** and **Switch engine** on **Play** let you switch between local builds and installed legacy engines. Each source build records its repository, branch, and commit. **Rebuild** fetches the branch again. If a rebuild fails or is cancelled, the previous build stays available. Git and Cargo build scripts run with your user permissions, so build repositories you trust.
+**Forks** and **Switch engine** on **Play** let you switch between local builds and installed legacy engines. Each source build records its repository, branch, commit hash, subject, and commit date. **Play** and **Forks** show the subject and how long ago the commit was made. **Rebuild** fetches the branch again. If a rebuild fails or is cancelled, the previous build stays available. Git and Cargo build scripts run with your user permissions, so build repositories you trust.
 
 ### Build requirements
 
@@ -46,7 +46,7 @@ Every engine and fork you play from the launcher shares one save folder. **Saves
 ## Performance and warm-up
 
 - **Performance** exposes the selected fork's supported window size limit, fit-to-display option, output resolution, and launch presets. On Linux, **Use Gamescope** enables a fullscreen session with relative mouse capture when Gamescope is installed.
-- **RAZDA4A XEN** can read launch presets from the repository. When the launcher has release-branch support, it also fetches the official presets and FidelityFX runtime from `main`. The legacy RAZDA4A build offers preset selection, FSR upscaling and quality controls, output resolution, and frame generation. **F3** toggles its performance panel.
+- **RAZDA4A XEN** can read launch presets from the repository. When the launcher has release-branch support, it also fetches the official presets and FidelityFX runtime from `main`. With PC FSR enabled on a compatible source build, press **F6** and use **Tab** to reach **Graphics**. Use **Left** and **Right** to change **FSR sharpness** for the current session. Changes apply immediately. **Game default** restores the title's sharpening. The legacy RAZDA4A build offers preset selection, FSR upscaling and quality controls, output resolution, and frame generation. **F3** toggles its performance panel.
 - **Legacy Makita** offers hardware-based **Auto** tuning and a **Custom** mode with Safe Mode, ray tracing where supported, an FPS counter, experimental 60 FPS menus, pipeline preload, extra texture upload time, and mapped VRAM and card buffer controls. On Linux, its offline option uses a network namespace where supported.
 - **Advanced** shows the active launch variables and opens the engine's settings file. Add `VICTORY_NAME=value` entries to override launch values, or leave a value empty to clear one. Managed forks have their own `settings-fork-….ini`. FidelityFX DLLs can be staged from the source or build output, and `VICTORY_FIDELITYFX_DIR` can point to a local runtime.
 - **Warm-up** checks the game files, prepares the Wine prefix on Linux, translates shaders, and builds recorded pipelines where supported. Run it manually or automatically before play. **Every known pipeline** builds the expanded set when available. **Redo everything** resets preparation markers after a driver update. You can open the cache folder or minimize the launcher during play while it keeps logging.
@@ -90,6 +90,8 @@ cargo build --locked --release
 ```
 
 The release build is written to `target/release/`. Set `XDG_DATA_HOME` and `XDG_CACHE_HOME` to temporary directories to try a separate setup on Linux.
+
+Linux packages should place the x64 Windows SDK redistributable `d3dcompiler_47.dll` in `proton/` beside the launcher. For a local source build, place it in `runtime/` under the Linux state directory. Proton uses it to compile the shaders that draw the menu and HUD. [Windows SDK redistributable guidance](https://learn.microsoft.com/en-us/windows/win32/directx-sdk--august-2009)
 
 | Launcher argument | Action |
 | --- | --- |
