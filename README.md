@@ -96,7 +96,9 @@ Cargo builds enable updates when `VICTORY_UPDATE_KEY` is supplied at compile tim
 
 ## Donate, credits, and license
 
-**Donate** copies the project's Bitcoin mainnet wallet address `bc1qk85c3n42p3a7d540zqn54dz3spaa5ccd5rf0pm` and links to the projects behind the launcher.
+**Donate** if you want to support the development `bc1qk85c3n42p3a7d540zqn54dz3spaa5ccd5rf0pm`
+
+## Check out :)
 
 - RAZDA4A XEN by crossducking provides the engine and launch profiles. [RAZDA4A XEN](https://github.com/crossducking/RAZDA4A-XEN)
 - iconicpink-blue by neverresetbr provides the PC prompt artwork and tools. [iconicpink-blue](https://github.com/neverresetbr/iconicpink-blue)
