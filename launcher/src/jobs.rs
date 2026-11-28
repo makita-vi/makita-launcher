@@ -1,0 +1,607 @@
+//! Warm-up steps and the game itself, run on a worker thread; the window
+//! reads their output and progress from a channel.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::diagnostics::{self, Capture, Mode, TimedCapture};
+use crate::engine::Engine;
+use crate::game::{Launch, os};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Task {
+    /// The dump's files are there and readable.
+    CheckFiles,
+    /// Linux: a Proton 11.0-3 copy with the indexed-view wineserver.
+    FastWine,
+    /// Linux: the Wine prefix made before the first start.
+    Prefix,
+    /// `victory shaders`: every shader translated into the cache.
+    Shaders,
+    /// `victory warm`: host pipelines made into the driver's cache.
+    Pipelines,
+    Startup,
+    Play,
+}
+
+impl Task {
+    pub fn name(self) -> &'static str {
+        match self {
+            Task::CheckFiles => "Check game files",
+            Task::FastWine => "Faster wineserver",
+            Task::Prefix => "Prepare Wine prefix",
+            Task::Shaders => "Translate shaders",
+            Task::Pipelines => "Build pipelines",
+            Task::Startup => "Measure startup",
+            Task::Play => "Game",
+        }
+    }
+}
+
+pub enum Msg {
+    Line(String),
+    Progress { label: String, done: usize, total: usize },
+    Start(Task),
+    End(Task, Result<(), String>, Duration),
+    FirstFrame(Duration),
+    Recording(Capture),
+    /// The whole list is done; `Some(code)` if the game ran.
+    Finished { ok: bool, game: Option<i32>, presented: bool },
+}
+
+/// Settings of the warm-up.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub launch: Launch,
+    pub tasks: Vec<Task>,
+    pub shader_jobs: usize,
+    pub warm_jobs: usize,
+    pub full_warm: bool,
+    pub mode: Mode,
+    pub prompt_mirror: Option<PathBuf>,
+}
+
+pub struct Job {
+    pub rx: Receiver<Msg>,
+    pub engine: Engine,
+    pub mode: Mode,
+    cancel: Arc<AtomicBool>,
+    frames: Arc<Mutex<Frames>>,
+}
+
+impl Job {
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub fn record(&self) -> Option<Instant> {
+        let mut frames = self.frames.lock().ok()?;
+        if !frames.presented || frames.capture.is_some() {
+            return None;
+        }
+        let begins = Instant::now() + diagnostics::RECORD_DELAY;
+        frames.capture = Some(TimedCapture::new(begins));
+        Some(begins)
+    }
+}
+
+#[derive(Default)]
+struct Frames {
+    presented: bool,
+    capture: Option<TimedCapture>,
+}
+
+/// What is ready and what the warm-up still has to do.
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub shaders_supported: bool,
+    pub pipelines_supported: bool,
+    pub shaders_ready: bool,
+    /// Pipelines earlier sessions drew with (`early-pipelines.txt`).
+    pub recorded: usize,
+    /// All pipelines ever seen (`known-pipelines.bin`) exist.
+    pub known: bool,
+    /// The recorded ones are built for this version.
+    pub pipelines_ready: bool,
+    /// Linux only.
+    pub fast_wine: Option<bool>,
+    pub fast_wine_possible: bool,
+    pub prefix_ready: bool,
+}
+
+fn shader_marker(l: &Launch) -> String {
+    format!("{}\n{}\n", l.dirs.build_id(), l.dump.display())
+}
+
+fn pipeline_marker(l: &Launch, full: bool) -> String {
+    let early = fs::metadata(l.dirs.pipelines().join("early-pipelines.txt"));
+    let stamp = early.ok().map(|m| (m.len(), m.modified().ok()));
+    format!("{}\n{stamp:?}\nfull={full}\n", l.dirs.build_id())
+}
+
+pub fn status(l: &Launch) -> Status {
+    let d = &l.dirs;
+    let read = |name: &str| fs::read_to_string(d.cache.join(name)).unwrap_or_default();
+    let early = fs::read_to_string(d.pipelines().join("early-pipelines.txt")).unwrap_or_default();
+    let linux = cfg!(not(windows));
+    let fast = l.proton.as_ref().is_some_and(|p| p.fast);
+    let can_patch = linux && !fast && shipped_wineserver_runs(&d.shipped_wineserver());
+    let installed = can_patch && same_file(&crate::game::fast_proton_dir().join("files/bin/wineserver"), &d.shipped_wineserver());
+    let features = l.fork_features();
+    Status {
+        shaders_supported: features.as_ref().is_none_or(|f| f.shaders),
+        pipelines_supported: features.as_ref().is_none_or(|f| f.pipelines),
+        shaders_ready: read("prepared-shaders.txt") == shader_marker(l),
+        recorded: early.lines().filter(|l| !l.trim().is_empty()).count(),
+        known: d.pipelines().join("known-pipelines.bin").is_file(),
+        pipelines_ready: read("prepared-pipelines.txt") == pipeline_marker(l, false)
+            || read("prepared-pipelines.txt") == pipeline_marker(l, true),
+        fast_wine: linux.then_some(fast),
+        fast_wine_possible: can_patch && !installed && source_proton(l).is_some(),
+        prefix_ready: !linux || d.prefix.join("system.reg").is_file(),
+    }
+}
+
+/// The bundled wineserver was built on a new system (glibc 2.38); an older
+/// one cannot run it, and then the stock wineserver stays.
+fn shipped_wineserver_runs(server: &Path) -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        server.is_file()
+            && Command::new(server).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    })
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((fs::read(a), fs::read(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// The stock Proton the patched wineserver was built for (same protocol).
+fn source_proton(l: &Launch) -> Option<PathBuf> {
+    let want = fs::read_to_string(l.dirs.app.join("wine/proton-version")).unwrap_or_else(|_| "proton-11.0-3".into());
+    let want = want.trim();
+    crate::hw::find_protons(&l.dirs.app).into_iter().find(|p| !p.fast && p.version.starts_with(want)).map(|p| p.dir)
+}
+
+/// The steps due now: what "warm up before playing" runs.
+pub fn due(s: &Status, full: bool) -> Vec<Task> {
+    let mut t = vec![Task::CheckFiles];
+    if s.fast_wine == Some(false) && s.fast_wine_possible {
+        t.push(Task::FastWine);
+    }
+    if !s.prefix_ready {
+        t.push(Task::Prefix);
+    }
+    if s.shaders_supported && !s.shaders_ready {
+        t.push(Task::Shaders);
+    }
+    if s.pipelines_supported && !s.pipelines_ready && (s.recorded > 0 || (full && s.known)) {
+        t.push(Task::Pipelines);
+    }
+    t
+}
+
+pub fn start(plan: Plan) -> Job {
+    let engine = plan.launch.dirs.engine;
+    let mode = plan.mode;
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let frames = Arc::new(Mutex::new(Frames::default()));
+    let worker_frames = frames.clone();
+    std::thread::spawn(move || {
+        let w = Worker { tx: tx.clone(), cancel: flag, plan, frames: worker_frames };
+        let mut ok = true;
+        let mut game = None;
+        for &task in &w.plan.tasks {
+            if w.cancel.load(Ordering::Relaxed) {
+                ok = false;
+                break;
+            }
+            let _ = tx.send(Msg::Start(task));
+            let began = Instant::now();
+            let result = w.run(task, &mut game);
+            let failed = result.is_err();
+            let _ = tx.send(Msg::End(task, result, began.elapsed()));
+            // A warm-up step that fails is not a reason not to play.
+            if failed && (w.plan.mode == Mode::Quick || task == Task::Play || task == Task::CheckFiles || w.cancel.load(Ordering::Relaxed)) {
+                ok = false;
+                break;
+            }
+        }
+        let presented = w.frames.lock().unwrap().presented;
+        let _ = tx.send(Msg::Finished { ok: ok && game.is_none_or(|c| c == 0), game, presented });
+    });
+    Job { rx, engine, mode, cancel, frames }
+}
+
+struct Worker {
+    tx: Sender<Msg>,
+    cancel: Arc<AtomicBool>,
+    plan: Plan,
+    frames: Arc<Mutex<Frames>>,
+}
+
+enum CommandEnd {
+    Exited(i32),
+    FirstFrame,
+    Stopped,
+}
+
+impl Worker {
+    fn say(&self, text: impl Into<String>) {
+        let _ = self.tx.send(Msg::Line(text.into()));
+    }
+
+    fn run(&self, task: Task, game: &mut Option<i32>) -> Result<(), String> {
+        let l = &self.plan.launch;
+        let d = &l.dirs;
+        match task {
+            Task::CheckFiles => {
+                let mut total = 0u64;
+                for name in crate::game::REQUIRED {
+                    let p = crate::game::file_in(&l.dump, name).ok_or(format!("{name} is missing"))?;
+                    let m = fs::metadata(&p).map_err(|e| format!("{name}: {e}"))?;
+                    if m.len() == 0 {
+                        return Err(format!("{name} is empty"));
+                    }
+                    // A first block read: the drive is there and readable.
+                    let mut f = fs::File::open(&p).map_err(|e| format!("{name}: {e}"))?;
+                    // (Up to 4 KiB: the manifest is smaller.)
+                    let _ = f.read(&mut [0u8; 4096]).map_err(|e| format!("{name}: {e}"))?;
+                    total += m.len();
+                }
+                self.say(format!("game files present ({:.1} GB checked)", total as f64 / 1e9));
+                Ok(())
+            }
+            Task::FastWine => {
+                let src = source_proton(l).ok_or("Proton 11.0-3 was not found")?;
+                let dst = crate::game::fast_proton_dir();
+                if !dst.join("files/bin/wine").is_file() {
+                    self.say(format!("copying {} (shares data on btrfs/xfs)", src.display()));
+                    let tmp = dst.with_extension("new");
+                    let _ = fs::remove_dir_all(&tmp);
+                    self.command(Command::new("cp").args(["-a", "--reflink=auto"]).arg(&src).arg(&tmp), None)?;
+                    fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+                }
+                let server = dst.join("files/bin/wineserver");
+                let tmp = server.with_extension("new");
+                fs::copy(d.shipped_wineserver(), &tmp).and_then(|_| fs::rename(&tmp, &server)).map_err(|e| e.to_string())?;
+                self.say(format!("installed the patched wineserver in {}", dst.display()));
+                Ok(())
+            }
+            Task::Prefix => {
+                let wine = l.wine().ok_or("no Proton is chosen")?;
+                let mut c = Command::new(wine);
+                c.args(["wineboot", "-u"]);
+                l.wine_env(&mut c);
+                self.command(&mut c, None)?;
+                if let Some(server) = l.wineserver() {
+                    let mut c = Command::new(server);
+                    c.arg("-w");
+                    l.wine_env(&mut c);
+                    let _ = c.status();
+                }
+                Ok(())
+            }
+            Task::Shaders => {
+                let mut args = vec![os("shaders"), os("--jobs"), self.plan.shader_jobs.to_string().into()];
+                args.push(l.game_path(crate::game::SHADERS));
+                self.command(&mut l.victory(&args, true)?, None)?;
+                let _ = fs::write(d.cache.join("prepared-shaders.txt"), shader_marker(l));
+                Ok(())
+            }
+            Task::Pipelines => {
+                let mut args: Vec<OsString> = vec![os("warm"), os("--jobs"), self.plan.warm_jobs.to_string().into()];
+                let s = status(l);
+                if !(self.plan.full_warm && s.known) {
+                    if s.recorded == 0 {
+                        self.say("no pipelines recorded yet: they are written down while you play");
+                        return Ok(());
+                    }
+                    args.push(os("--used"));
+                }
+                self.command(&mut l.victory(&args, true)?, None)?;
+                let _ = fs::write(d.cache.join("prepared-pipelines.txt"), pipeline_marker(l, self.plan.full_warm));
+                Ok(())
+            }
+            Task::Play | Task::Startup => {
+                let patched = self.plan.prompt_mirror.as_ref().map(|folder| {
+                    let mut launch = l.clone();
+                    launch.dump = folder.clone();
+                    launch.settings.retain(|(name, _)| name != "VICTORY_GAME_DIR");
+                    launch
+                });
+                let l = patched.as_ref().unwrap_or(l);
+                let quick = task == Task::Startup;
+                let log = d.logs.join(if quick { "benchmark-startup.log" } else { "last-run.log" });
+                if !quick {
+                    let _ = fs::rename(&log, d.logs.join("previous-run.log"));
+                }
+                self.say(format!("log: {}", log.display()));
+                let title = l.game_path(crate::game::TITLE_EXE);
+                let mut args = vec![os("run")];
+                if let Some(model) = &l.console {
+                    args.extend([os("--console"), os(model)]);
+                }
+                args.extend([title, os("--execute")]);
+                let mut command = l.victory(&args, false)?;
+                let trace = self.plan.mode != Mode::Play;
+                if trace {
+                    command.env("VICTORY_LOG", "info,victory_gpu::frame=debug");
+                }
+                if quick {
+                    let data = d.state.join("benchmark-data");
+                    fs::create_dir_all(&data).map_err(|e| format!("creating the benchmark data folder: {e}"))?;
+                    if cfg!(windows) {
+                        command.current_dir(&data).env("VICTORY_DATA_DIR", &data);
+                    } else {
+                        command.env("VICTORY_DATA_DIR", crate::game::wine_path(&data));
+                    }
+                }
+                let status = l.gamescope_status();
+                if let Some(path) = &status {
+                    // Clear the previous play's status before Gamescope starts.
+                    fs::write(path, "").map_err(|e| format!("creating {}: {e}", path.display()))?;
+                }
+                let result = self.command_end(&mut command, Some(&log), trace);
+                if !quick && matches!(result, Ok(CommandEnd::Stopped)) && log_has_present(&log) {
+                    self.frames.lock().unwrap().presented = true;
+                }
+                let used_gamescope = status.is_some();
+                let child_code = status.and_then(|path| {
+                    let code = fs::read_to_string(&path).ok().and_then(|text| text.trim().parse().ok());
+                    let _ = fs::remove_file(path);
+                    code
+                });
+                let code = match result? {
+                    CommandEnd::Exited(code) => code,
+                    CommandEnd::FirstFrame => return Ok(()),
+                    CommandEnd::Stopped => return Err("stopped".into()),
+                };
+                let code = match (code, child_code) {
+                    (_, Some(code)) => code,
+                    (0, None) if used_gamescope => return Err("Gamescope closed before the game reported its exit status.".into()),
+                    (code, None) => code,
+                };
+                *game = Some(code);
+                if quick && code == 0 && !self.frames.lock().unwrap().presented {
+                    return Err("The game exited before its first successful present.".into());
+                }
+                if code == 0 { Ok(()) } else { Err(format!("the game ended with code {code}")) }
+            }
+        }
+    }
+
+    fn command(&self, c: &mut Command, log: Option<&Path>) -> Result<(), String> {
+        match self.command_end(c, log, false)? {
+            CommandEnd::Exited(0) | CommandEnd::FirstFrame => Ok(()),
+            CommandEnd::Exited(code) => Err(format!("ended with code {code}")),
+            CommandEnd::Stopped => Err("stopped".into()),
+        }
+    }
+
+    fn stop_child(&self, child: &mut std::process::Child) {
+        crate::sys::kill_tree(child.id());
+        let _ = child.kill();
+        if let Some(server) = self.plan.launch.wineserver() {
+            // Stop Wine's processes in this launcher's prefix before draining output.
+            let mut command = Command::new(server);
+            command.arg("-k");
+            self.plan.launch.wine_env(&mut command);
+            let _ = command.status();
+        }
+        let _ = child.wait();
+    }
+
+    fn finish_capture(&self, now: Instant, force: bool) {
+        let mut frames = self.frames.lock().unwrap();
+        if frames.capture.as_ref().is_some_and(|capture| force || capture.due(now))
+            && let Some(capture) = frames.capture.take()
+        {
+            let _ = self.tx.send(Msg::Recording(capture.finish(now)));
+        }
+    }
+
+    /// Runs `c` with its output sent to the window (and `log`), until it
+    /// ends or the job is cancelled.
+    fn command_end(&self, c: &mut Command, log: Option<&Path>, trace: bool) -> Result<CommandEnd, String> {
+        let file = match log {
+            Some(p) => Some(Arc::new(Mutex::new(fs::File::create(p).map_err(|e| e.to_string())?))),
+            None => None,
+        };
+        let began = Instant::now();
+        let mut child = c
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot start {:?}: {e}", c.get_program()))?;
+        let pipes: [Option<Box<dyn Read + Send>>; 2] =
+            [child.stdout.take().map(|p| Box::new(p) as _), child.stderr.take().map(|p| Box::new(p) as _)];
+        let readers: Vec<_> = pipes
+            .into_iter()
+            .flatten()
+            .map(|pipe| {
+                let (tx, file) = (self.tx.clone(), file.clone());
+                let frames = trace.then(|| self.frames.clone());
+                std::thread::spawn(move || read_lines(pipe, &tx, file.as_deref(), frames.as_deref(), began))
+            })
+            .collect();
+        let result = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(CommandEnd::Exited(status.code().unwrap_or(-1))),
+                Ok(None) => {}
+                Err(error) => {
+                    self.stop_child(&mut child);
+                    break Err(error.to_string());
+                }
+            }
+            if self.cancel.load(Ordering::Relaxed) {
+                self.say("stopping...");
+                self.stop_child(&mut child);
+                break Ok(CommandEnd::Stopped);
+            }
+            if trace && self.plan.mode == Mode::Quick {
+                if self.frames.lock().unwrap().presented {
+                    self.stop_child(&mut child);
+                    break Ok(CommandEnd::FirstFrame);
+                }
+                if began.elapsed() >= diagnostics::STARTUP_TIMEOUT {
+                    self.stop_child(&mut child);
+                    break Err("Timed out waiting five minutes for the first successful present.".into());
+                }
+            }
+            if trace && self.plan.mode == Mode::Gameplay {
+                self.finish_capture(Instant::now(), false);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let stopped = Instant::now();
+        for r in readers {
+            let _ = r.join();
+        }
+        if trace && self.plan.mode == Mode::Gameplay {
+            self.finish_capture(stopped, true);
+        }
+        self.say(format!("({:.0} s)", began.elapsed().as_secs_f64()));
+        result
+    }
+}
+
+/// Normal play writes periodic frame summaries instead of per-frame trace events.
+fn log_has_present(path: &Path) -> bool {
+    let Ok(log) = fs::File::open(path) else { return false };
+    BufReader::new(log).lines().map_while(Result::ok).any(|line| frame_summary(&line))
+}
+
+fn frame_summary(line: &str) -> bool {
+    line.split_once(" INFO victory_gpu::host: ")
+        .and_then(|(_, event)| event.split_once(" fps, "))
+        .is_some_and(|(fps, rest)| fps.parse::<f64>().is_ok_and(|fps| fps.is_finite() && fps > 0.0) && rest.contains(" ms/frame ("))
+}
+
+/// Lines end at `\n` or `\r` (the progress bars redraw with `\r`).
+fn read_lines(mut pipe: Box<dyn Read + Send>, tx: &Sender<Msg>, file: Option<&Mutex<fs::File>>, frames: Option<&Mutex<Frames>>, began: Instant) {
+    let mut buffer = [0u8; 8192];
+    let mut line = Vec::new();
+    while let Ok(n @ 1..) = pipe.read(&mut buffer) {
+        if frames.is_none() && let Some(f) = file
+            && let Ok(mut f) = f.lock()
+        {
+            let _ = f.write_all(&buffer[..n]);
+        }
+        for &b in &buffer[..n] {
+            if b == b'\n' || b == b'\r' {
+                if !line.is_empty() {
+                    output_line(tx, &line, file, frames, began);
+                    line.clear();
+                }
+            } else {
+                line.push(b);
+            }
+        }
+    }
+    if !line.is_empty() {
+        output_line(tx, &line, file, frames, began);
+    }
+}
+
+fn output_line(tx: &Sender<Msg>, bytes: &[u8], file: Option<&Mutex<fs::File>>, frames: Option<&Mutex<Frames>>, began: Instant) {
+    let line = String::from_utf8_lossy(bytes);
+    if let Some(frames) = frames {
+        if let Some(timestamp) = diagnostics::frame_timestamp(&line) {
+            let now = Instant::now();
+            let mut frames = frames.lock().unwrap();
+            if !frames.presented {
+                frames.presented = true;
+                let _ = tx.send(Msg::FirstFrame(now - began));
+            }
+            if let Some(capture) = frames.capture.as_mut() {
+                capture.frame(now, timestamp);
+            }
+            return;
+        }
+        if let Some(file) = file && let Ok(mut file) = file.lock() {
+            let _ = file.write_all(bytes).and_then(|_| file.write_all(b"\n"));
+        }
+    }
+    send_line(tx, &line);
+}
+
+fn send_line(tx: &Sender<Msg>, line: &str) {
+    if let Some((label, done, total)) = progress(line) {
+        let _ = tx.send(Msg::Progress { label, done, total });
+    } else {
+        let _ = tx.send(Msg::Line(line.to_owned()));
+    }
+}
+
+/// `Host pipelines [######------]    120/1498` (apps/victory/src/progress.rs).
+pub fn progress(line: &str) -> Option<(String, usize, usize)> {
+    let open = line.find(" [")?;
+    let close = line[open..].find(']')? + open;
+    let (done, total) = line[close + 1..].trim().split_once('/')?;
+    let bar = &line[open + 2..close];
+    if !bar.chars().all(|c| c == '#' || c == '-') {
+        return None;
+    }
+    Some((line[..open].trim().to_owned(), done.trim().parse().ok()?, total.trim().parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_lines() {
+        assert_eq!(
+            progress("Host pipelines [######------------------]    120/1498"),
+            Some(("Host pipelines".into(), 120, 1498))
+        );
+        assert_eq!(progress("Shaders [------------------------]      0/25689"), Some(("Shaders".into(), 0, 25689)));
+        assert_eq!(progress("warn [x] 1/2"), None);
+        assert_eq!(progress("plain text"), None);
+    }
+
+    #[test]
+    fn due_steps() {
+        let fresh = Status { shaders_supported: true, fast_wine: Some(false), fast_wine_possible: true, ..Default::default() };
+        assert_eq!(due(&fresh, false), [Task::CheckFiles, Task::FastWine, Task::Prefix, Task::Shaders]);
+        let played = Status { shaders_ready: true, pipelines_supported: true, recorded: 10, prefix_ready: true, ..Default::default() };
+        assert_eq!(due(&played, false), [Task::CheckFiles, Task::Pipelines]);
+        let ready = Status { pipelines_ready: true, ..played };
+        assert_eq!(due(&ready, true), [Task::CheckFiles]);
+    }
+
+    #[test]
+    fn trace_reports_startup_once_and_keeps_frame_events_out_of_the_launcher_log() {
+        let input = b"2026-11-26T01:02:03Z DEBUG victory_gpu::frame: present token=1\r\n\
+                      2026-11-26T01:02:04Z DEBUG victory_gpu::frame: present token=2\n\
+                      VK_ERROR_DEVICE_LOST\n";
+        let (tx, rx) = mpsc::channel();
+        let frames = Mutex::new(Frames::default());
+        read_lines(Box::new(std::io::Cursor::new(input)), &tx, None, Some(&frames), Instant::now());
+        assert!(frames.lock().unwrap().presented);
+        assert!(matches!(rx.try_recv(), Ok(Msg::FirstFrame(_))));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Line(line)) if line == "VK_ERROR_DEVICE_LOST"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_a_frame_summary_confirms_normal_play_rendered() {
+        assert!(frame_summary("2026-11-28T00:32:59Z  INFO victory_gpu::host: 2.2 fps, 457.1 ms/frame (24.1 preparing: copies)"));
+        assert!(!frame_summary("2026-11-28T00:32:59Z  INFO victory_gpu::host: presenting to a window width=1920 height=1080"));
+        assert!(!frame_summary("2026-11-28T00:32:59Z  WARN victory_gpu::host: swap chain did not present the frame"));
+    }
+}

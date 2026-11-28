@@ -1,0 +1,29 @@
+diff --git a/crates/victory-gpu/src/quick.rs b/crates/victory-gpu/src/quick.rs
+--- a/crates/victory-gpu/src/quick.rs
++++ b/crates/victory-gpu/src/quick.rs
+@@ -218,4 +218,12 @@
++/// Whether to reserve the quick settings shortcuts in the game window.
++pub fn shortcut_enabled() -> bool {
++    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
++        std::env::var_os("VICTORY_QUICK_SHORTCUT").is_none_or(|value| value != "0")
++    });
++    *ENABLED
++}
++
+ /// Whether a key down opens or closes the menu: Win+R, or F6.
+ pub fn toggles(vk: usize, win: bool) -> bool {
+-    (vk == VK_R && win) || vk == VK_F6
++    shortcut_enabled() && ((vk == VK_R && win) || vk == VK_F6)
+ }
+diff --git a/crates/victory-hle/src/modules/gameinput/window.rs b/crates/victory-hle/src/modules/gameinput/window.rs
+--- a/crates/victory-hle/src/modules/gameinput/window.rs
++++ b/crates/victory-hle/src/modules/gameinput/window.rs
+@@ -222,7 +222,7 @@ fn hook_win_r() {
+     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+     static ONCE: Once = Once::new();
+     ONCE.call_once(|| {
+-        if crate::modules::xmem::on_wine() {
++        if crate::modules::xmem::on_wine() || !victory_gpu::quick::shortcut_enabled() {
+             return;
+         }
+         // SAFETY: a hook procedure of this module, on a thread that pumps
