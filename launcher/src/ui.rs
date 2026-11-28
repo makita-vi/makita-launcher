@@ -10,7 +10,7 @@ use crate::engine::Engine;
 use crate::hw::GB;
 use crate::jobs::Task;
 use crate::tune::{Level, Tuning, WindowLimit, size_text};
-use crate::{App, Updater, forks, game, input, prompts, sys, update};
+use crate::{App, Updater, forks, game, input, prompts, saves, sys, update};
 
 use crate::paint::{self, ACCENT, BG, BORDER, CARD, DEEP, FAINT, HOVER, MUTED, PANEL, PRESS, RAISED, TEXT};
 const GOOD: Color32 = Color32::from_rgb(92, 214, 150);
@@ -27,6 +27,7 @@ pub enum Page {
     Forks,
     Performance,
     Controls,
+    Saves,
     Tweaks,
     WarmUp,
     Benchmarks,
@@ -37,7 +38,7 @@ pub enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 11] = [Page::Play, Page::Forks, Page::Performance, Page::Controls, Page::Tweaks, Page::WarmUp, Page::Benchmarks, Page::System, Page::Log, Page::Updates, Page::Donate];
+    const ALL: [Page; 12] = [Page::Play, Page::Forks, Page::Performance, Page::Controls, Page::Saves, Page::Tweaks, Page::WarmUp, Page::Benchmarks, Page::System, Page::Log, Page::Updates, Page::Donate];
     /// `--page NAME` (screenshots, shortcuts).
     pub fn named(name: &str) -> Page {
         Page::ALL.into_iter().find(|p| p.label().replace('-', "").eq_ignore_ascii_case(&name.replace('-', ""))).unwrap_or_default()
@@ -48,6 +49,7 @@ impl Page {
             Page::Forks => "Forks",
             Page::Performance => "Performance",
             Page::Controls => "Controls",
+            Page::Saves => "Saves",
             Page::Tweaks => "Tweaks",
             Page::WarmUp => "Warm-up",
             Page::Benchmarks => "Benchmarks",
@@ -65,6 +67,7 @@ impl Page {
             Page::Forks => "Build Victory forks from GitHub or GitLab and choose which one to play.",
             Page::Performance => "Window, resolution, upscaling and engine presets.",
             Page::Controls => "Mouse feel, key bindings and hotkeys.",
+            Page::Saves => "Your progress, its backups, and saves from other Victory forks.",
             Page::Tweaks => "Optional extras for the game.",
             Page::WarmUp => "Prepare shaders and pipelines so the game does not stutter.",
             Page::Benchmarks => "Measure start-up and frame times on this PC.",
@@ -77,7 +80,7 @@ impl Page {
 
     /// The sidebar, in groups: playing, extras, the launcher itself.
     const NAV: [&'static [Page]; 3] = [
-        &[Page::Play, Page::Forks, Page::Performance, Page::Controls, Page::WarmUp],
+        &[Page::Play, Page::Forks, Page::Performance, Page::Controls, Page::Saves, Page::WarmUp],
         &[Page::Tweaks, Page::Benchmarks, Page::System],
         &[Page::Log, Page::Updates, Page::Donate],
     ];
@@ -370,6 +373,7 @@ impl eframe::App for App {
         self.poll_fork();
         self.poll_prompts();
         self.poll_update();
+        self.poll_saves();
         if self.in_game_shortcut() && ctx.input(|input| input.events.iter().any(|event| {
             matches!(event, egui::Event::Key { key: egui::Key::F6, pressed: true, repeat: false, modifiers, .. }
                 if *modifiers == egui::Modifiers::NONE)
@@ -385,7 +389,8 @@ impl eframe::App for App {
         if self.fork_job.is_none() && ctx.data_mut(|data| data.remove_temp::<bool>(close_after_build)) == Some(true) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        let busy = self.job.is_some() || self.fork_job.is_some() || self.prompts_job.is_some() || self.picker.is_some() || matches!(self.updater, Updater::Checking(_) | Updater::Installing(_));
+        let busy = self.job.is_some() || self.fork_job.is_some() || self.prompts_job.is_some() || self.picker.is_some() || self.saves.searching() || self.saves.picker.is_some()
+            || matches!(self.updater, Updater::Checking(_) | Updater::Installing(_));
         ctx.request_repaint_after(if busy { Duration::from_millis(150) } else { Duration::from_secs(60) });
 
         if self.quick_menu_open {
@@ -422,6 +427,7 @@ impl eframe::App for App {
                     Page::Forks => self.forks_page(ui),
                     Page::Performance => self.performance_page(ui),
                     Page::Controls => self.controls_page(ui),
+                    Page::Saves => self.saves_page(ui),
                     Page::Tweaks => self.tweaks_page(ui),
                     Page::WarmUp => self.warm_page(ui),
                     Page::Benchmarks => self.benchmarks_page(ui),
@@ -1562,6 +1568,272 @@ impl App {
         });
     }
 
+    fn saves_page(&mut self, ui: &mut egui::Ui) {
+        if !self.saves.loaded {
+            self.saves.refresh(&self.dirs.data, &self.dirs.state);
+            // Looked for once per launcher start, in the background.
+            if self.saves.places.is_none() && !self.saves.searching() {
+                self.saves.search(&self.dirs.data, &self.dirs.state, &self.dirs.prefix);
+            }
+        }
+        // Saves change only while no game runs; everything here backs up before it writes.
+        let running = self.job.is_some();
+        let why = "Close the game first";
+        let mut act = None;
+        let confirm_id = egui::Id::new("saves-confirm");
+        let confirm: Option<String> = ui.data(|d| d.get_temp(confirm_id));
+        let mut confirm_next = confirm.clone();
+
+        card(ui, "Your saves", "One folder shared by every engine and fork you play from this launcher.", |ui| {
+            if self.saves.saves.is_empty() {
+                ui.label(RichText::new("No saves yet. Play once, or bring in saves from another fork below.").color(MUTED));
+            }
+            for (i, save) in self.saves.saves.iter().enumerate() {
+                if i > 0 {
+                    divider(ui);
+                }
+                let key = format!("save:{}", save.rel.display());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new(&save.label).color(if save.is_progress() { TEXT } else { MUTED }));
+                        let mut parts = vec![save.kind().to_owned(), engine_ago(save.time), size(save.bytes)];
+                        if save.label != save.name {
+                            parts.push(save.name.clone());
+                        }
+                        ui.label(RichText::new(parts.join("  ·  ")).size(12.0).color(FAINT));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if confirm.as_deref() == Some(&key) {
+                            if ui.add_enabled(!running, subtle("Confirm delete")).on_disabled_hover_text(why).clicked() {
+                                act = Some(SaveAction::Delete(i));
+                                confirm_next = None;
+                            }
+                        } else if ui.add_enabled(!running, subtle("Delete")).on_hover_text("Backed up first, so a backup can bring it back.").on_disabled_hover_text(why).clicked() {
+                            confirm_next = Some(key);
+                        }
+                    });
+                });
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!self.saves.saves.is_empty(), primary("Back up now", 14.0)).clicked() {
+                    act = Some(SaveAction::BackUp);
+                }
+                if ui.add(subtle("Open folder")).clicked() {
+                    sys::open(&self.dirs.data);
+                }
+            });
+            divider(ui);
+            row(ui, "Back up before each play", "Keeps the last 10 of these. Skipped when nothing changed since the last backup.", |ui| {
+                if toggle(ui, &mut self.cfg.backup_before_play).changed() {
+                    self.cfg.save(&self.dirs);
+                }
+            });
+        });
+
+        card(ui, "Saves from other forks", "Every Victory fork stores saves the same way. Forks run on their own keep them in a data folder next to their exe, in Victory's default folder, or where victory.toml points. Bringing saves in keeps the newer copy of each save, and backs up yours first.", |ui| {
+            ui.horizontal(|ui| {
+                let searching = self.saves.searching();
+                let label = if self.saves.places.is_some() { "Search again" } else { "Find saves on this PC" };
+                if ui.add_enabled(!searching, primary(label, 14.0)).clicked() {
+                    act = Some(SaveAction::Search);
+                }
+                if ui.add_enabled(self.saves.picker.is_none(), subtle("Add a folder…")).on_hover_text("A fork's folder, or the data folder it keeps saves in").clicked() {
+                    act = Some(SaveAction::AddFolder);
+                }
+                if searching {
+                    ui.spinner();
+                    ui.label(RichText::new("Looking through your folders…").color(MUTED));
+                }
+            });
+            let Some(places) = &self.saves.places else { return };
+            ui.add_space(6.0);
+            if places.is_empty() {
+                ui.label(RichText::new("No other saves found. If a fork keeps them somewhere else, use Add a folder.").color(MUTED));
+            }
+            for (i, place) in places.iter().enumerate() {
+                divider(ui);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.set_max_width((ui.available_width() - 260.0).max(220.0));
+                        ui.label(RichText::new(&place.label).color(TEXT));
+                        let summary = match place.saves.iter().filter(|s| s.is_progress()).count() {
+                            _ if place.saves.is_empty() => "No saves yet".to_owned(),
+                            0 => format!("Profile only  ·  {}", engine_ago(place.newest())),
+                            n => {
+                                let latest = place.saves.iter().find(|s| s.is_progress()).map(|s| s.label.clone()).unwrap_or_default();
+                                format!("{n} save{}  ·  latest {}  ·  {latest}", if n == 1 { "" } else { "s" }, engine_ago(place.newest()))
+                            }
+                        };
+                        ui.label(RichText::new(summary).size(12.5).color(MUTED));
+                        ui.add(egui::Label::new(RichText::new(place.data.display().to_string()).size(11.0).color(FAINT)).truncate());
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if place.custom && ui.add(subtle("Remove")).on_hover_text("Forget this folder. Its files stay.").clicked() {
+                            act = Some(SaveAction::Forget(i));
+                        }
+                        if ui.add(subtle("Open")).clicked() {
+                            sys::open(if place.data.is_dir() { &place.data } else { place.data.parent().unwrap_or(&place.data) });
+                        }
+                        if ui.add_enabled(!running && !self.saves.saves.is_empty(), subtle("Send mine"))
+                            .on_hover_text("Copy your saves there, newer copies win. That folder's saves are backed up here first.")
+                            .on_disabled_hover_text(if running { why } else { "You have no saves to send" }).clicked()
+                        {
+                            act = Some(SaveAction::Send(i));
+                        }
+                        if ui.add_enabled(!running && !place.saves.is_empty(), primary("Bring in", 13.0)).on_disabled_hover_text(why).clicked() {
+                            act = Some(SaveAction::BringIn(i));
+                        }
+                    });
+                });
+            }
+        });
+
+        card(ui, "Backups", "Taken before each play and before the launcher changes any saves. Restoring backs up the current saves first.", |ui| {
+            if self.saves.backups.is_empty() {
+                ui.label(RichText::new("No backups yet.").color(MUTED));
+            }
+            const SHOWN: usize = 12;
+            for (i, backup) in self.saves.backups.iter().enumerate().take(SHOWN) {
+                if i > 0 {
+                    divider(ui);
+                }
+                let key = format!("backup:{}", backup.dir.display());
+                let elsewhere = !backup.origin.as_os_str().is_empty() && backup.origin != self.dirs.data;
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new(if backup.reason.is_empty() { "Backup" } else { &backup.reason }).color(TEXT));
+                        let mut parts = vec![engine_ago(backup.time), format!("{} save{}", backup.saves, if backup.saves == 1 { "" } else { "s" })];
+                        if elsewhere {
+                            parts.push(format!("from {}", backup.origin.display()));
+                        }
+                        ui.label(RichText::new(parts.join("  ·  ")).size(12.0).color(FAINT));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if confirm.as_deref() == Some(&key) {
+                            if ui.add(subtle("Confirm delete")).clicked() {
+                                act = Some(SaveAction::DeleteBackup(i));
+                                confirm_next = None;
+                            }
+                        } else if ui.add(subtle("Delete")).clicked() {
+                            confirm_next = Some(key);
+                        }
+                        let to = if elsewhere { "Put these saves back in the folder they came from." } else { "Replace your saves with these." };
+                        if ui.add_enabled(!running, subtle("Restore")).on_hover_text(to).on_disabled_hover_text(why).clicked() {
+                            act = Some(SaveAction::Restore(i));
+                        }
+                    });
+                });
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if self.saves.backups.len() > SHOWN {
+                    ui.label(RichText::new(format!("{} older backups in the folder.", self.saves.backups.len() - SHOWN)).color(MUTED));
+                }
+                if ui.add(subtle("Open backups folder")).clicked() {
+                    let root = saves::Manager::root(&self.dirs.state);
+                    let _ = std::fs::create_dir_all(&root);
+                    sys::open(&root);
+                }
+            });
+        });
+        if let Some((level, text)) = &self.save_notice {
+            status_line(ui, *level, text);
+        }
+        if confirm_next != confirm {
+            ui.data_mut(|d| match &confirm_next {
+                Some(key) => d.insert_temp(confirm_id, key.clone()),
+                None => drop(d.remove_temp::<String>(confirm_id)),
+            });
+        }
+        if let Some(action) = act {
+            self.save_action(action);
+        }
+    }
+
+    fn poll_saves(&mut self) {
+        if let Some(picked) = self.saves.poll() {
+            let data = saves::data_for(&picked);
+            saves::Manager::add_custom(&self.dirs.state, &data);
+            self.save_notice = Some((Level::Info, format!("Added {}.", data.display())));
+            self.saves.search(&self.dirs.data, &self.dirs.state, &self.dirs.prefix);
+        }
+    }
+
+    fn save_action(&mut self, action: SaveAction) {
+        let own = self.dirs.data.clone();
+        let root = saves::Manager::root(&self.dirs.state);
+        let place = |i: usize| self.saves.places.as_ref().and_then(|p| p.get(i)).cloned();
+        let backup = |data: &std::path::Path, reason: String| saves::back_up(data, &root, &reason, false).map_err(|e| format!("Could not back up first, so nothing changed: {e}"));
+        let result: Result<String, String> = match action {
+            SaveAction::BackUp => match saves::back_up(&own, &root, "Backed up by you", false) {
+                Ok(Some(b)) => Ok(format!("Backed up {} saves.", b.saves)),
+                Ok(None) => Ok("Nothing to back up.".into()),
+                Err(e) => Err(format!("Could not back up: {e}")),
+            },
+            SaveAction::Search => {
+                self.saves.search(&own, &self.dirs.state, &self.dirs.prefix);
+                return;
+            }
+            SaveAction::AddFolder => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(sys::pick_folder("Choose a Victory fork's folder, or the data folder it keeps saves in"));
+                });
+                self.saves.picker = Some(rx);
+                return;
+            }
+            SaveAction::Forget(i) => {
+                if let Some(p) = place(i) {
+                    saves::Manager::remove_custom(&self.dirs.state, &p.data);
+                    if let Some(places) = &mut self.saves.places {
+                        places.remove(i);
+                    }
+                }
+                return;
+            }
+            SaveAction::BringIn(i) => match place(i) {
+                Some(p) => backup(&own, format!("Before bringing in saves from {}", p.label))
+                    .and_then(|_| saves::merge(&p.data, &own).map_err(|e| format!("Could not copy saves from {}: {e}", p.label)))
+                    .map(|m| format!("From {}: {}", p.label, m.text())),
+                None => return,
+            },
+            SaveAction::Send(i) => match place(i) {
+                Some(p) => backup(&p.data, format!("{} saves before sending yours", p.label))
+                    .and_then(|_| saves::merge(&own, &p.data).map_err(|e| format!("Could not copy saves to {}: {e}", p.label)))
+                    .map(|m| format!("To {}: {}", p.label, m.text())),
+                None => return,
+            },
+            SaveAction::Delete(i) => match self.saves.saves.get(i).cloned() {
+                Some(s) => backup(&own, format!("Before deleting {}", s.label))
+                    .and_then(|_| saves::delete(&s, &own).map_err(|e| format!("Could not delete {}: {e}", s.label)))
+                    .map(|()| format!("Deleted {}. The newest backup still has it.", s.label)),
+                None => return,
+            },
+            SaveAction::Restore(i) => match self.saves.backups.get(i).cloned() {
+                Some(b) => {
+                    let target = if b.origin.as_os_str().is_empty() { own.clone() } else { b.origin.clone() };
+                    backup(&target, format!("Before restoring the backup from {}", engine_ago(b.time)))
+                        .and_then(|_| saves::restore(&b, &target).map_err(|e| format!("Could not restore: {e}")))
+                        .map(|()| format!("Restored the backup from {} to {}.", engine_ago(b.time), if target == own { "your saves".to_owned() } else { target.display().to_string() }))
+                }
+                None => return,
+            },
+            SaveAction::DeleteBackup(i) => match self.saves.backups.get(i) {
+                Some(b) => std::fs::remove_dir_all(&b.dir).map(|()| "Backup deleted.".to_owned()).map_err(|e| format!("Could not delete the backup: {e}")),
+                None => return,
+            },
+        };
+        self.save_notice = Some(match result {
+            Ok(text) => (Level::Good, text),
+            Err(text) => (Level::Stop, text),
+        });
+        self.saves.refresh(&own, &self.dirs.state);
+    }
+
     fn warm_page(&mut self, ui: &mut egui::Ui) {
         if !self.dirs.has(self.cfg.engine) {
             self.engine_overview(ui);
@@ -1911,6 +2183,31 @@ impl App {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SaveAction {
+    BackUp,
+    Search,
+    AddFolder,
+    Forget(usize),
+    BringIn(usize),
+    Send(usize),
+    Delete(usize),
+    Restore(usize),
+    DeleteBackup(usize),
+}
+
+fn engine_ago(time: u64) -> String {
+    crate::engine::ago(time)
+}
+
+fn size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.0} KB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
+}
+
 /// At most `n` characters, with "…" when cut.
 fn short_text(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_owned() } else { s.chars().take(n - 1).collect::<String>() + "…" }
@@ -2050,7 +2347,8 @@ fn log_tail(path: &std::path::Path, max: u64) -> String {
 fn shot(ctx: &egui::Context) {
     let Some(path) = std::env::var_os("VICTORY_LAUNCHER_SHOT") else { return };
     let frame = ctx.cumulative_frame_nr();
-    if frame == 30 {
+    let at = std::env::var("VICTORY_LAUNCHER_SHOT_FRAME").ok().and_then(|f| f.parse().ok()).unwrap_or(30);
+    if frame == at {
         ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
     }
     ctx.request_repaint();

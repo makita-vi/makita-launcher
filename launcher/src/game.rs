@@ -302,6 +302,8 @@ pub struct Config {
     pub close_when_started: bool,
     pub pc_prompts: bool,
     pub quick_shortcut: bool,
+    /// Copy the saves aside before each play (repeats skipped, last 10 kept).
+    pub backup_before_play: bool,
     /// The first start has begun building the default fork (RAZDA4A XEN).
     pub default_fork_started: bool,
     pub engine: Engine,
@@ -327,6 +329,7 @@ impl Default for Config {
             close_when_started: false,
             pc_prompts: false,
             quick_shortcut: true,
+            backup_before_play: true,
             default_fork_started: false,
             engine: Engine::Makita,
             razda4a: crate::engine::Choices::default(),
@@ -404,6 +407,7 @@ impl Config {
                 "close_when_started" => self.close_when_started = b,
                 "pc_prompts" => self.pc_prompts = b,
                 "quick_shortcut" => self.quick_shortcut = b,
+                "backup_before_play" => self.backup_before_play = b,
                 "default_fork_started" => self.default_fork_started = b,
                 "engine" => self.engine = Engine::parse(v).unwrap_or_default(),
                 "razda4a_preset" => self.razda4a.preset = v.to_owned(),
@@ -486,7 +490,7 @@ impl Config {
             maybe(self.razda4a.framegen),
             b(self.default_fork_started),
         );
-        text.push_str(&format!("quick_shortcut={}\n", b(self.quick_shortcut)));
+        text.push_str(&format!("quick_shortcut={}\nbackup_before_play={}\n", b(self.quick_shortcut), b(self.backup_before_play)));
         for (&id, choice) in &self.forks {
             let key = Engine::Fork(id).id();
             let output = choice.output.map(tune::size_text).unwrap_or_default();

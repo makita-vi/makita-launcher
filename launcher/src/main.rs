@@ -16,6 +16,7 @@ mod jobs;
 mod paint;
 mod prompts;
 mod quick;
+mod saves;
 mod sys;
 mod tune;
 mod ui;
@@ -142,6 +143,25 @@ fn main() -> std::process::ExitCode {
                 }
                 return if all.is_empty() { 1.into() } else { 0.into() };
             }
+            // The launcher's saves and those of forks found on this PC.
+            "--saves" => {
+                let Ok(dirs) = Dirs::new() else { return 1.into() };
+                let show = |saves: &[saves::Save]| {
+                    for s in saves {
+                        println!("  {}\t{}\t{}\t{} bytes\t{}", s.kind(), s.label, engine::ago(s.time), s.bytes, s.rel.display());
+                    }
+                };
+                println!("{} (this launcher)", dirs.data.display());
+                show(&saves::scan(&dirs.data));
+                let started = Instant::now();
+                let places = saves::find(&dirs.data, &dirs.state, &dirs.prefix, &saves::Manager::custom(&dirs.state));
+                for place in &places {
+                    println!("{}: {}", place.label, place.data.display());
+                    show(&place.saves);
+                }
+                println!("{} other places, searched in {:.1}s", places.len(), started.elapsed().as_secs_f32());
+                return 0.into();
+            }
             "--sha256" => {
                 println!("{}", update::sha256_file(&next()).unwrap_or_default());
                 return 0.into();
@@ -229,6 +249,8 @@ struct App {
     fork_branch: String,
     fork_job: Option<forks::Job>,
     fork_notice: Option<(Level, String)>,
+    saves: saves::Manager,
+    save_notice: Option<(Level, String)>,
 }
 
 impl App {
@@ -309,6 +331,8 @@ impl App {
             quick_notice: None,
             quick_overlay,
             quick_menu_open: false,
+            saves: saves::Manager::default(),
+            save_notice: None,
         };
         app.set_dump();
         if let Some(p) = &args.page {
@@ -676,6 +700,15 @@ impl App {
             self.say("Press F6 in the game to open quick settings.".into());
         }
         self.cfg.save(&self.dirs);
+        if tasks.contains(&Task::Play) && mode == Mode::Play && self.cfg.backup_before_play {
+            // Small (a few MB at most), and skipped when nothing changed since the last one.
+            match saves::back_up(&self.dirs.data, &saves::Manager::root(&self.dirs.state), "Before playing", true) {
+                Ok(Some(_)) => self.say("Saves backed up before playing.".into()),
+                Ok(None) => {}
+                Err(error) => self.say(format!("Could not back up saves before playing: {error}")),
+            }
+            self.saves.loaded = false;
+        }
         let plan = jobs::Plan {
             launch,
             tasks,

@@ -35,6 +35,14 @@ On builds with guided setup, the launcher starts building **RAZDA4A XEN `dev`** 
 - The full **Makita picture overlay** can change FSR 1 scaling, sharpening, and the FPS counter during play. Output resolution, upscaler, and render scale apply on the next launch. Frame generation can be toggled live when the game started with it. Its experimental built-in FSR 4 mode uses 1080p output. The launcher's picture settings share `quick.ini` with the engine. With the launcher focused, **F6** opens the corresponding settings view when the shortcut is enabled.
 - Use the **In-game shortcut** control on **Play** to disable **F6** and **Win+R** on the next launch for builds that support the preference. The launcher button for settings stays available.
 
+## Saves
+
+Every engine and fork you play from the launcher shares one save folder. **Saves** lists your story saves, player profile, and game settings with the game's own save names and dates.
+
+- **Back up now** copies your saves to a dated backup. With **Back up before each play** on, the launcher also backs up before every start, skips repeats when nothing changed, and keeps the last 10 automatic backups. **Restore** first backs up the current saves, then puts the backup back. **Delete** removes a save after backing it up.
+- **Saves from other forks** searches this PC for Victory forks run outside the launcher: a fork folder's `data` folder, Victory's default `%LOCALAPPDATA%\victory\data` (also inside Wine prefixes), and `data_dir` in a `victory.toml`. Use **Add a folder** for a fork kept elsewhere.
+- **Bring in** copies a fork's saves into yours. **Send mine** copies yours to that fork. Both keep the newer copy of each save and back up the side they change first.
+
 ## Performance and warm-up
 
 - **Performance** exposes the selected fork's supported window size limit, fit-to-display option, output resolution, and launch presets. On Linux, **Use Gamescope** enables a fullscreen session with relative mouse capture when Gamescope is installed.
@@ -66,6 +74,7 @@ On builds with guided setup, the launcher starts building **RAZDA4A XEN `dev`** 
 | Windows caches | `cache/` and `cache-<engine id>/` under the state directory |
 | Managed engines | `forks/` under the state directory |
 | Saves and shared settings | `data/` under the state directory, including `input.ini` and `quick.ini` |
+| Save backups | `save-backups/` under the state directory |
 | Launcher preferences and engine overrides | `launcher.ini` and `settings*.ini` in the state directory |
 
 ## Local development
@@ -88,7 +97,7 @@ The release build is written to `target/release/`. Set `XDG_DATA_HOME` and `XDG_
 | `--engine <id>`, `--choose-dump`, `--play` | Select an installed engine, pick a game folder, or start playing. |
 | `--warmup`, `--precompile` | Run warm-up or mark shader and pipeline preparation due again. |
 | `--safe`, `--ray-tracing` | Start with the corresponding legacy Makita settings. |
-| `--version`, `--detect`, `--presets` | Print the launcher version, detected hardware and settings, or legacy RAZDA4A presets. |
+| `--version`, `--detect`, `--presets`, `--saves` | Print the launcher version, detected hardware and settings, legacy RAZDA4A presets, or your saves and those found from other forks. |
 | `--update-now` | Check and install a signed launcher update without opening a window. |
 | `--public-key`, `--sign`, `--sha256` | Derive a release public key, sign a manifest, or hash a file. |
 
