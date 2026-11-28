@@ -461,7 +461,7 @@ impl App {
     }
 
     fn warm_due(&self) -> bool {
-        self.dirs.has(self.cfg.engine) && self.dump.is_ok() && crate::jobs::due(&self.status, self.cfg.full_warm).len() > 1
+        self.dirs.has(self.cfg.engine) && self.dump.is_ok() && crate::jobs::due(&self.status).len() > 1
     }
 
     fn sidebar(&mut self, ctx: &egui::Context) {
@@ -973,12 +973,8 @@ impl App {
             steps.push((s.shaders_ready, "Shaders", if s.shaders_ready { "translated for this version" } else { "a few minutes, once per version" }.into()));
         }
         if s.pipelines_supported {
-            let pipes = match (s.recorded, s.pipelines_ready) {
-                (0, _) => "recorded while you play".to_owned(),
-                (n, true) => format!("{n} built"),
-                (n, false) => format!("{n} recorded, to build"),
-            };
-            steps.push((s.pipelines_ready || s.recorded == 0, "Pipelines", pipes));
+            let (ready, detail) = pipeline_step(&s);
+            steps.push((ready, "Pipelines", detail));
         }
         let all_ready = steps.iter().all(|(done, _, _)| *done);
         let subtitle = if self.cfg.warm_before_play { "Missing steps run automatically when you press Play." } else { "Run the warm-up so the game does not stutter while it compiles." };
@@ -1853,13 +1849,9 @@ impl App {
             if s.shaders_supported {
                 check_row(ui, s.shaders_ready, "Translate shaders", if s.shaders_ready { "done for this version" } else { "a few minutes, once per version" });
             }
-            let pipes = match (s.recorded, s.pipelines_ready) {
-                (0, _) => "none recorded yet: the game writes them down while you play".to_owned(),
-                (n, true) => format!("{n} from earlier sessions, built"),
-                (n, false) => format!("{n} from earlier sessions, to build"),
-            };
             if s.pipelines_supported {
-                check_row(ui, s.pipelines_ready || s.recorded == 0, "Build pipelines", &pipes);
+                let (ready, detail) = pipeline_step(&s);
+                check_row(ui, ready, "Build pipelines", &detail);
             }
             if !s.shaders_supported && !s.pipelines_supported && self.dump.is_ok() {
                 ui.label(RichText::new("This branch has no detected shader or pipeline warm-up commands.").color(MUTED));
@@ -2203,6 +2195,17 @@ fn size(bytes: u64) -> String {
 /// At most `n` characters, with "…" when cut.
 fn short_text(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_owned() } else { s.chars().take(n - 1).collect::<String>() + "…" }
+}
+
+fn pipeline_step(status: &crate::jobs::Status) -> (bool, String) {
+    let detail = match (status.full_pipelines, status.recorded, status.pipelines_ready) {
+        (true, _, true) => "known pipelines prepared".into(),
+        (true, _, false) => "all known pipelines to check and build".into(),
+        (false, 0, _) => "recorded while you play".into(),
+        (false, n, true) => format!("{n} from earlier sessions, prepared"),
+        (false, n, false) => format!("{n} from earlier sessions, to build"),
+    };
+    (status.pipelines_ready || !status.has_pipelines(), detail)
 }
 
 fn fork_revision(fork: &forks::Installed) -> String {

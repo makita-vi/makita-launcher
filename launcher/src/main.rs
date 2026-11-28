@@ -521,7 +521,7 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        self.status = self.launch().as_ref().map(jobs::status).unwrap_or_default();
+        self.status = self.launch().as_ref().map(|launch| jobs::status(launch, self.cfg.full_warm)).unwrap_or_default();
     }
 
     fn set_dump(&mut self) {
@@ -730,10 +730,13 @@ impl App {
 
     fn warm_up(&mut self, all: bool) {
         self.refresh();
-        let mut tasks = jobs::due(&self.status, self.cfg.full_warm);
+        let mut tasks = jobs::due(&self.status);
         if all {
-            for (t, supported) in [(Task::Shaders, self.status.shaders_supported), (Task::Pipelines, self.status.pipelines_supported)] {
-                if supported && !tasks.contains(&t) {
+            for (t, available) in [
+                (Task::Shaders, self.status.shaders_supported),
+                (Task::Pipelines, self.status.pipelines_supported && self.status.has_pipelines()),
+            ] {
+                if available && !tasks.contains(&t) {
                     tasks.push(t);
                 }
             }
@@ -743,7 +746,7 @@ impl App {
 
     fn play(&mut self) {
         self.refresh();
-        let mut tasks = if self.cfg.warm_before_play { jobs::due(&self.status, self.cfg.full_warm) } else { vec![Task::CheckFiles] };
+        let mut tasks = if self.cfg.warm_before_play { jobs::due(&self.status) } else { vec![Task::CheckFiles] };
         tasks.push(Task::Play);
         self.begin(tasks, Mode::Play);
     }
@@ -756,7 +759,7 @@ impl App {
             return;
         }
         self.refresh();
-        let mut tasks = jobs::due(&self.status, self.cfg.full_warm);
+        let mut tasks = jobs::due(&self.status);
         tasks.push(if mode == Mode::Quick { Task::Startup } else { Task::Play });
         self.begin(tasks, mode);
     }
@@ -846,6 +849,8 @@ impl App {
                 (true, _, _) if quick => (Level::Good, "Quick benchmark complete.".into()),
                 (false, _, _) if quick => (Level::Warn, "Quick benchmark ended early. See Benchmarks or Log for details.".into()),
                 (true, _, Some(_)) => (Level::Good, "The game ended normally.".into()),
+                (true, _, None) if self.results.iter().all(|(task, _)| *task == Task::CheckFiles) =>
+                    (Level::Good, "No warm-up steps are due.".into()),
                 (true, _, None) => (Level::Good, "Warm-up done.".into()),
                 (false, _, Some(_)) => {
                     let recovery = if engine == engine::Engine::Makita && self.cfg.auto {
@@ -855,7 +860,7 @@ impl App {
                     };
                     (Level::Warn, format!("The game ended with an error.{recovery} Log: {}", self.dirs.logs.join("last-run.log").display()))
                 }
-                (false, _, None) => (Level::Warn, "A step failed; see the log below.".into()),
+                (false, _, None) => (Level::Warn, "A step failed. See Log for details.".into()),
             });
             self.refresh();
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));

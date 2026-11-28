@@ -619,8 +619,8 @@ impl Launch {
             let to = d.bin.join(name);
             let same = match (fs::metadata(&from), fs::metadata(&to)) {
                 (Ok(a), Ok(b)) if a.len() == b.len() && a.modified().ok() <= b.modified().ok() => {
-                    // Two Proton builds can have DLLs of the same size and an older timestamp.
-                    !matches!(name, D3D_COMPILER | "dxgi.dll" | "d3d12.dll" | "d3d12core.dll" | "libvkd3d-1.dll" | "libvkd3d-shader-1.dll" | "libvkd3d-utils-1.dll")
+                    // Older or rebuilt binaries can have the same size and an older timestamp.
+                    !matches!(name, "victory.exe" | D3D_COMPILER | "dxgi.dll" | "d3d12.dll" | "d3d12core.dll" | "libvkd3d-1.dll" | "libvkd3d-shader-1.dll" | "libvkd3d-utils-1.dll")
                         || matches!((fs::read(&from), fs::read(&to)), (Ok(a), Ok(b)) if a == b)
                 }
                 (Err(e), _) => return Err(format!("{} is missing ({e})", from.display())),

@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::diagnostics::{self, Capture, Mode, TimedCapture};
 use crate::engine::Engine;
@@ -111,7 +111,9 @@ pub struct Status {
     pub recorded: usize,
     /// All pipelines ever seen (`known-pipelines.bin`) exist.
     pub known: bool,
-    /// The recorded ones are built for this version.
+    /// The selected scope includes the full catalog.
+    pub full_pipelines: bool,
+    /// The selected set was prepared for this build.
     pub pipelines_ready: bool,
     /// Linux only.
     pub fast_wine: Option<bool>,
@@ -119,20 +121,41 @@ pub struct Status {
     pub prefix_ready: bool,
 }
 
+impl Status {
+    pub fn has_pipelines(&self) -> bool {
+        self.full_pipelines || self.recorded > 0
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
+}
+
+fn warm_build(l: &Launch) -> String {
+    // Forks can be rebuilt from the same commit with different launcher patches.
+    format!("{}\nexe={:?}", l.dirs.build_id(), file_stamp(&l.dirs.victory_exe()))
+}
+
 fn shader_marker(l: &Launch) -> String {
-    format!("{}\n{}\n", l.dirs.build_id(), l.dump.display())
+    let archive = crate::game::file_in(&l.dump, crate::game::SHADERS).and_then(|path| file_stamp(&path));
+    format!("{}\n{}\narchive={archive:?}\n", warm_build(l), l.dump.display())
 }
 
 fn pipeline_marker(l: &Launch, full: bool) -> String {
-    let early = fs::metadata(l.dirs.pipelines().join("early-pipelines.txt"));
-    let stamp = early.ok().map(|m| (m.len(), m.modified().ok()));
-    format!("{}\n{stamp:?}\nfull={full}\n", l.dirs.build_id())
+    let pipelines = l.dirs.pipelines();
+    let known = file_stamp(&pipelines.join("known-pipelines.bin"));
+    let early = if full { None } else { file_stamp(&pipelines.join("early-pipelines.txt")) };
+    let runtime = l.proton.as_ref().map(|p| (&p.dir, &p.version, file_stamp(&l.dirs.vkd3d(p).join("d3d12core.dll"))));
+    format!("{}\nruntime={runtime:?}\nknown={known:?}\nearly={early:?}\nfull={full}\n", warm_build(l))
 }
 
-pub fn status(l: &Launch) -> Status {
+pub fn status(l: &Launch, full: bool) -> Status {
     let d = &l.dirs;
     let read = |name: &str| fs::read_to_string(d.cache.join(name)).unwrap_or_default();
     let early = fs::read_to_string(d.pipelines().join("early-pipelines.txt")).unwrap_or_default();
+    let known = d.pipelines().join("known-pipelines.bin").is_file();
+    let full_pipelines = full && known;
+    let pipeline_preparation = read("prepared-pipelines.txt");
     let linux = cfg!(not(windows));
     let fast = l.proton.as_ref().is_some_and(|p| p.fast);
     let can_patch = linux && !fast && shipped_wineserver_runs(&d.shipped_wineserver());
@@ -143,9 +166,10 @@ pub fn status(l: &Launch) -> Status {
         pipelines_supported: features.as_ref().is_none_or(|f| f.pipelines),
         shaders_ready: read("prepared-shaders.txt") == shader_marker(l),
         recorded: early.lines().filter(|l| !l.trim().is_empty()).count(),
-        known: d.pipelines().join("known-pipelines.bin").is_file(),
-        pipelines_ready: read("prepared-pipelines.txt") == pipeline_marker(l, false)
-            || read("prepared-pipelines.txt") == pipeline_marker(l, true),
+        known,
+        full_pipelines,
+        pipelines_ready: (known && pipeline_preparation == pipeline_marker(l, true))
+            || (!full_pipelines && pipeline_preparation == pipeline_marker(l, false)),
         fast_wine: linux.then_some(fast),
         fast_wine_possible: can_patch && !installed && source_proton(l).is_some(),
         prefix_ready: !linux || d.prefix.join("system.reg").is_file(),
@@ -174,7 +198,7 @@ fn source_proton(l: &Launch) -> Option<PathBuf> {
 }
 
 /// The steps due now: what "warm up before playing" runs.
-pub fn due(s: &Status, full: bool) -> Vec<Task> {
+pub fn due(s: &Status) -> Vec<Task> {
     let mut t = vec![Task::CheckFiles];
     if s.fast_wine == Some(false) && s.fast_wine_possible {
         t.push(Task::FastWine);
@@ -185,7 +209,7 @@ pub fn due(s: &Status, full: bool) -> Vec<Task> {
     if s.shaders_supported && !s.shaders_ready {
         t.push(Task::Shaders);
     }
-    if s.pipelines_supported && !s.pipelines_ready && (s.recorded > 0 || (full && s.known)) {
+    if s.pipelines_supported && !s.pipelines_ready && s.has_pipelines() {
         t.push(Task::Pipelines);
     }
     t
@@ -203,6 +227,7 @@ pub fn start(plan: Plan) -> Job {
         let w = Worker { tx: tx.clone(), cancel: flag, plan, frames: worker_frames };
         let mut ok = true;
         let mut game = None;
+        let warmup_only = mode == Mode::Play && !w.plan.tasks.contains(&Task::Play);
         for &task in &w.plan.tasks {
             if w.cancel.load(Ordering::Relaxed) {
                 ok = false;
@@ -213,6 +238,9 @@ pub fn start(plan: Plan) -> Job {
             let result = w.run(task, &mut game);
             let failed = result.is_err();
             let _ = tx.send(Msg::End(task, result, began.elapsed()));
+            if failed && warmup_only {
+                ok = false;
+            }
             // A warm-up step that fails is not a reason not to play.
             if failed && (w.plan.mode == Mode::Quick || task == Task::Play || task == Task::CheckFiles || w.cancel.load(Ordering::Relaxed)) {
                 ok = false;
@@ -297,22 +325,26 @@ impl Worker {
             Task::Shaders => {
                 let mut args = vec![os("shaders"), os("--jobs"), self.plan.shader_jobs.to_string().into()];
                 args.push(l.game_path(crate::game::SHADERS));
-                self.command(&mut l.victory(&args, true)?, None)?;
-                let _ = fs::write(d.cache.join("prepared-shaders.txt"), shader_marker(l));
+                let marker = shader_marker(l);
+                self.command(&mut l.victory(&args, true)?, Some(&d.logs.join("warm-up-shaders.log")))?;
+                fs::write(d.cache.join("prepared-shaders.txt"), marker)
+                    .map_err(|e| format!("Saving the shader warm-up status: {e}"))?;
                 Ok(())
             }
             Task::Pipelines => {
                 let mut args: Vec<OsString> = vec![os("warm"), os("--jobs"), self.plan.warm_jobs.to_string().into()];
-                let s = status(l);
-                if !(self.plan.full_warm && s.known) {
-                    if s.recorded == 0 {
-                        self.say("no pipelines recorded yet: they are written down while you play");
-                        return Ok(());
-                    }
+                let s = status(l, self.plan.full_warm);
+                if !s.has_pipelines() {
+                    self.say("no pipelines recorded yet: they are written down while you play");
+                    return Ok(());
+                }
+                if !s.full_pipelines {
                     args.push(os("--used"));
                 }
-                self.command(&mut l.victory(&args, true)?, None)?;
-                let _ = fs::write(d.cache.join("prepared-pipelines.txt"), pipeline_marker(l, self.plan.full_warm));
+                let marker = pipeline_marker(l, s.full_pipelines);
+                self.command(&mut l.victory(&args, true)?, Some(&d.logs.join("warm-up-pipelines.log")))?;
+                fs::write(d.cache.join("prepared-pipelines.txt"), marker)
+                    .map_err(|e| format!("Saving the pipeline warm-up status: {e}"))?;
                 Ok(())
             }
             Task::Play | Task::Startup => {
@@ -577,11 +609,67 @@ mod tests {
     #[test]
     fn due_steps() {
         let fresh = Status { shaders_supported: true, fast_wine: Some(false), fast_wine_possible: true, ..Default::default() };
-        assert_eq!(due(&fresh, false), [Task::CheckFiles, Task::FastWine, Task::Prefix, Task::Shaders]);
+        assert_eq!(due(&fresh), [Task::CheckFiles, Task::FastWine, Task::Prefix, Task::Shaders]);
         let played = Status { shaders_ready: true, pipelines_supported: true, recorded: 10, prefix_ready: true, ..Default::default() };
-        assert_eq!(due(&played, false), [Task::CheckFiles, Task::Pipelines]);
+        assert_eq!(due(&played), [Task::CheckFiles, Task::Pipelines]);
         let ready = Status { pipelines_ready: true, ..played };
-        assert_eq!(due(&ready, true), [Task::CheckFiles]);
+        assert_eq!(due(&ready), [Task::CheckFiles]);
+    }
+
+    #[test]
+    fn preparation_follows_the_selected_scope_and_executable() {
+        let root = std::env::temp_dir().join(format!("makita-warmup-test-{}", std::process::id()));
+        let d = crate::game::Dirs {
+            engine: Engine::Fork(1),
+            app: root.join("app"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+            data: root.join("data"),
+            logs: root.join("logs"),
+            lock: root.join(".lock"),
+            bin: root.join("bin"),
+            prefix: root.join("pfx"),
+            mesa: root.join("mesa"),
+        };
+        fs::create_dir_all(d.engine_dir()).unwrap();
+        fs::create_dir_all(d.pipelines()).unwrap();
+        let exe = d.victory_exe();
+        fs::write(&exe, "original").unwrap();
+        fs::write(d.engine_dir().join("build.txt"), "same upstream commit").unwrap();
+        let known = d.pipelines().join("known-pipelines.bin");
+        fs::write(&known, "old catalog").unwrap();
+        let launch = Launch {
+            dump: root.join("dump"),
+            dirs: d,
+            settings: Vec::new(),
+            preset: String::new(),
+            proton: None,
+            offline: false,
+            gamescope: false,
+            gamescope_display: None,
+            console: None,
+        };
+        let pipeline = launch.dirs.cache.join("prepared-pipelines.txt");
+        let shader = launch.dirs.cache.join("prepared-shaders.txt");
+        fs::write(&pipeline, pipeline_marker(&launch, false)).unwrap();
+        fs::write(&shader, shader_marker(&launch)).unwrap();
+        assert!(status(&launch, false).pipelines_ready);
+        assert!(!status(&launch, true).pipelines_ready);
+        assert!(status(&launch, true).has_pipelines());
+
+        fs::write(&pipeline, pipeline_marker(&launch, true)).unwrap();
+        assert!(status(&launch, true).pipelines_ready);
+        assert!(status(&launch, false).pipelines_ready);
+        fs::write(known, "a new pipeline catalog").unwrap();
+        assert!(!status(&launch, true).pipelines_ready);
+
+        fs::write(&pipeline, pipeline_marker(&launch, true)).unwrap();
+        assert!(status(&launch, true).shaders_ready);
+        fs::write(exe, "rebuilt at the same upstream commit").unwrap();
+        let updated = status(&launch, true);
+        assert!(!updated.shaders_ready);
+        assert!(!updated.pipelines_ready);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
