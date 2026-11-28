@@ -1,0 +1,129 @@
+diff --git i/crates/victory-gpu/src/list/thin.rs w/crates/victory-gpu/src/list/thin.rs
+index 90700a8..fb476a0 100644
+--- i/crates/victory-gpu/src/list/thin.rs
++++ w/crates/victory-gpu/src/list/thin.rs
+@@ -146,5 +146,5 @@ impl Front {
+         };
+         if schedule {
+-            held(&READY).push_back(recording.clone());
++            held(&READY).push(recording.clone());
+             WORK.notify_one();
+         }
+@@ -164,5 +164,47 @@ impl Front {
+ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+ /// Recordings with words to translate.
+-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
++static READY: Mutex<Ready> = Mutex::new(Ready::new());
++
++/// What somebody waits for (a submitted list, which the line of submissions
++/// stands at; a list whose open host list a host call needs) goes ahead of
++/// what the title still records: with every thread busy, the line waited while
++/// they translated lists nobody had submitted. Each kind is in order.
++struct Ready {
++    first: VecDeque<Arc<Recording>>,
++    rest: VecDeque<Arc<Recording>>,
++}
++
++impl Ready {
++    const fn new() -> Ready {
++        Ready { first: VecDeque::new(), rest: VecDeque::new() }
++    }
++
++    fn push(&mut self, recording: Arc<Recording>) {
++        // (Read under the lock [`Ready::promote`] is called under: whichever
++        // comes second sees the other.)
++        if recording.wanted.load(Relaxed) { &mut self.first } else { &mut self.rest }.push_back(recording);
++    }
++
++    fn pop(&mut self) -> Option<Arc<Recording>> {
++        self.first.pop_front().or_else(|| self.rest.pop_front())
++    }
++
++    /// `recording` is waited for from now on.
++    fn promote(&mut self, recording: &Arc<Recording>) {
++        if !recording.wanted.swap(true, Relaxed)
++            && let Some(at) = self.rest.iter().position(|r| Arc::ptr_eq(r, recording))
++            && let Some(r) = self.rest.remove(at)
++        {
++            self.first.push_back(r);
++        }
++    }
++}
++
++/// Whether what is waited for goes first (`VICTORY_THIN_WANTED_FIRST=0`: all
++/// in order, as before).
++fn wanted_first() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_WANTED_FIRST").is_none_or(|v| v != "0"))
++}
+ static WORK: Condvar = Condvar::new();
+ /// Lists of ours nobody uses, closed.
+@@ -273,4 +315,6 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+ pub(crate) struct Recording {
+     kind: u32,
++    /// Waited for ([`Ready`]); changed under its lock.
++    wanted: AtomicBool,
+     inner: Mutex<Inner>,
+     /// Translated to its end.
+@@ -306,4 +350,5 @@ impl Recording {
+         Recording {
+             kind,
++            wanted: AtomicBool::new(false),
+             inner: Mutex::default(),
+             done: AtomicBool::new(false),
+@@ -477,5 +522,5 @@ fn start() {
+                     let mut ready = held(&READY);
+                     loop {
+-                        match ready.pop_front() {
++                        match ready.pop() {
+                             Some(r) => break r,
+                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
+@@ -513,4 +558,10 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
+             front.close();
+             front.submitted = true;
++            if wanted_first()
++                && let Some(recording) = &front.recording
++                && !recording.done()
++            {
++                held(&READY).promote(recording);
++            }
+             front.recording.clone()
+         })
+@@ -597,4 +648,7 @@ pub(crate) fn for_external(this: This) -> Option<This> {
+     front.hand_over();
+     let recording = front.recording.as_ref()?;
++    if wanted_first() {
++        held(&READY).promote(recording);
++    }
+     let mut inner = held(&recording.inner);
+     if inner.scheduled {
+@@ -1156,4 +1210,29 @@ mod tests {
+     }
+ 
++    /// What is waited for comes first, each kind in order, and nothing is
++    /// lost or there twice.
++    #[test]
++    fn wanted_recordings_go_first() {
++        let all: Vec<_> = (0..5).map(|_| Arc::new(Recording::new(0))).collect();
++        let order = |ready: &mut Ready| {
++            std::iter::from_fn(|| ready.pop())
++                .map(|r| all.iter().position(|a| Arc::ptr_eq(a, &r)).unwrap())
++                .collect::<Vec<_>>()
++        };
++        let mut ready = Ready::new();
++        all[..4].iter().for_each(|r| ready.push(r.clone()));
++        assert_eq!(order(&mut ready), [0, 1, 2, 3]);
++
++        all[..4].iter().for_each(|r| ready.push(r.clone()));
++        ready.promote(&all[2]);
++        ready.promote(&all[1]);
++        ready.promote(&all[2]);
++        // Wanted before it has words (or while it is translated): its next
++        // ones go ahead too.
++        ready.promote(&all[4]);
++        ready.push(all[4].clone());
++        assert_eq!(order(&mut ready), [2, 1, 4, 0, 3]);
++    }
++
+     /// Arguments come out of a stream as they went in.
+     #[test]

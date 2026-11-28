@@ -9,6 +9,7 @@ mod engine;
 mod forks;
 #[cfg(target_os = "linux")]
 mod glibc_compat;
+mod advanced;
 mod game;
 mod hw;
 mod input;
@@ -80,9 +81,12 @@ fn main() -> std::process::ExitCode {
                 for n in &rec.notes {
                     println!("{:?}: {}", n.level, n.text);
                 }
-                for (k, v) in tune::settings(&rec.tuning, OS) {
+                let mut settings = tune::settings(&rec.tuning, OS);
+                tune::linux_defaults(&hw, OS, rec.tuning.safe, &mut settings);
+                for (k, v) in settings {
                     println!("{k}={v}");
                 }
+                println!("Fork auto tuning: {:#?}", tune::recommend_fork(&hw));
                 return 0.into();
             }
             // Release tools (ship/build.sh); the key is not in any package.
@@ -213,12 +217,24 @@ enum Updater {
     Off,
 }
 
+enum StartupAction {
+    Play,
+    WarmUp,
+}
+
+struct LaunchSettings {
+    vars: Vec<(String, String)>,
+    console: Option<String>,
+    preset: String,
+    window_limit: tune::WindowLimit,
+}
+
 struct App {
     dirs: Dirs,
     cfg: Config,
     hw: Hardware,
     rec: Recommendation,
-    monitor_known: bool,
+    startup_action: Option<StartupAction>,
     dump_text: String,
     dump: Result<PathBuf, String>,
     dump_version: Option<String>,
@@ -241,6 +257,7 @@ struct App {
     update_note: String,
     last_check: Option<Instant>,
     page: ui::Page,
+    advanced: advanced::Editor,
     controls: Option<Result<input::Editor, String>>,
     controls_notice: Option<(Level, String)>,
     quick_notice: Option<(Level, String)>,
@@ -310,7 +327,13 @@ impl App {
             cfg,
             hw,
             rec,
-            monitor_known: false,
+            startup_action: if args.warmup || args.precompile {
+                Some(StartupAction::WarmUp)
+            } else if args.play {
+                Some(StartupAction::Play)
+            } else {
+                None
+            },
             dump_text,
             dump: Err(String::new()),
             dump_version: None,
@@ -333,6 +356,7 @@ impl App {
             update_note: String::new(),
             last_check: None,
             page: ui::Page::default(),
+            advanced: advanced::Editor::default(),
             controls: None,
             controls_notice: None,
             quick_notice: None,
@@ -344,6 +368,7 @@ impl App {
         app.set_dump();
         if let Some(p) = &args.page {
             app.page = ui::Page::named(p);
+            app.advanced.open = p.eq_ignore_ascii_case("advanced");
         }
         if args.precompile {
             let _ = std::fs::remove_file(app.dirs.cache.join("prepared-shaders.txt"));
@@ -361,11 +386,6 @@ impl App {
             app.cfg.default_fork_started = true;
             app.cfg.save(&app.dirs);
             app.build_fork(forks::default_source());
-        }
-        if args.warmup || args.precompile {
-            app.warm_up(false);
-        } else if args.play {
-            app.play();
         }
         app
     }
@@ -390,8 +410,19 @@ impl App {
 
     /// RAZDA4A: the preset this start uses.
     fn razda4a_preset(&self) -> Option<&engine::Preset> {
-        let vram = self.hw.gpu().map_or(0, |g| g.vram);
-        engine::pick(&self.presets, &self.cfg.razda4a.preset, vram)
+        self.pick_preset(&self.presets, &self.cfg.razda4a.preset)
+    }
+
+    fn auto_fork_tuning(&self, preset: &str) -> Option<tune::ForkTuning> {
+        (self.cfg.auto_fork_tuning && preset.is_empty()).then(|| tune::recommend_fork(&self.hw))
+    }
+
+    fn pick_preset<'a>(&self, presets: &'a [engine::Preset], chosen: &str) -> Option<&'a engine::Preset> {
+        let prefer_safe = self.auto_fork_tuning(chosen).map_or_else(
+            || self.hw.gpu().is_some_and(|gpu| (1..14 * hw::GB).contains(&gpu.vram)),
+            |auto| auto.prefer_safe || self.cfg.last_failed(self.cfg.engine),
+        );
+        engine::pick(presets, chosen, prefer_safe)
     }
 
     fn set_engine(&mut self, e: engine::Engine) {
@@ -401,6 +432,7 @@ impl App {
         self.cfg.engine = e;
         self.cfg.save(&self.dirs);
         self.dirs = self.dirs.with_engine(e);
+        self.advanced.switched_engine();
         self.quick_overlay = quick::Overlay::detect(&self.dirs.victory_exe());
         self.quick_menu_open = false;
         self.quick_notice = None;
@@ -446,7 +478,18 @@ impl App {
                 self.forks = forks::list(&self.dirs.state);
                 self.set_engine(id);
                 let name = self.selected_fork().map(|fork| fork.source.name()).unwrap_or("Victory");
-                (Level::Good, format!("{name} is built and selected."))
+                let unavailable = [
+                    (!self.quick_overlay.configurable_controls, "saved-controls switch"),
+                    (!self.quick_overlay.configurable_shortcut, "in-game shortcut switch"),
+                ]
+                .into_iter()
+                .filter_map(|(missing, feature)| missing.then_some(feature))
+                .collect::<Vec<_>>();
+                if unavailable.is_empty() {
+                    (Level::Good, format!("{name} is built and selected."))
+                } else {
+                    (Level::Warn, format!("{name} is built and selected. This branch does not support: {}. See the build log.", unavailable.join(", ")))
+                }
             }
             Err(error) => (Level::Warn, error),
         });
@@ -454,6 +497,21 @@ impl App {
 
     fn launch(&self) -> Option<Launch> {
         let dump = self.dump.as_ref().ok()?.clone();
+        let plan = self.launch_settings()?;
+        Some(Launch {
+            dirs: self.dirs.clone(),
+            dump,
+            settings: plan.vars,
+            preset: plan.preset,
+            proton: self.proton(),
+            offline: self.tuning().offline,
+            gamescope: self.cfg.gamescope,
+            gamescope_display: self.hw.monitor.filter(|_| plan.window_limit == tune::WindowLimit::Display),
+            console: plan.console,
+        })
+    }
+
+    fn launch_settings(&self) -> Option<LaunchSettings> {
         if !self.dirs.has(self.cfg.engine) {
             return None;
         }
@@ -464,22 +522,26 @@ impl App {
             engine::Engine::Razda4a => self.cfg.razda4a.window_limit,
             engine::Engine::Fork(id) => self.cfg.forks.get(&id).unwrap_or(&defaults).window,
         };
-        let (mut settings, console, preset) = match self.cfg.engine {
+        let (mut settings, console, preset, safe) = match self.cfg.engine {
             engine::Engine::Makita => {
                 let mut settings = tune::settings(&t, OS);
                 window_limit.apply(&mut settings);
-                (settings, None, if t.safe { "Safe Mode" } else { "Fast" }.to_owned())
+                (settings, None, if t.safe { "Safe Mode" } else { "Fast" }.to_owned(), t.safe)
             }
             engine::Engine::Razda4a => {
                 let p = self.razda4a_preset()?;
-                (engine::settings(p, &self.cfg.razda4a), p.console.clone(), p.title.clone())
+                let auto = self.auto_fork_tuning(&self.cfg.razda4a.preset);
+                (engine::settings(p, &self.cfg.razda4a, auto), p.console.clone(), p.title.clone(), p.is_safe())
             }
             engine::Engine::Fork(id) => {
                 let choice = self.cfg.forks.get(&id).unwrap_or(&defaults);
                 let f = &self.selected_fork()?.features;
-                let vram = self.hw.gpu().map_or(0, |g| g.vram);
-                let preset = engine::pick(&self.fork_presets, &choice.preset, vram);
+                let preset = self.pick_preset(&self.fork_presets, &choice.preset);
                 let mut settings = preset.map(|p| p.settings.clone()).unwrap_or_default();
+                let safe = preset.is_some_and(|p| p.is_safe());
+                if let Some(auto) = self.auto_fork_tuning(&choice.preset) {
+                    auto.apply(&mut settings, f.window, f.output, safe);
+                }
                 if f.pipelines {
                     tune::apply(&mut settings, vec![("VICTORY_PIPELINE_BOOK".into(), Some("1".into()))]);
                 }
@@ -489,15 +551,20 @@ impl App {
                 if let Some(output) = choice.output.filter(|_| f.output) {
                     tune::apply(&mut settings, vec![("VICTORY_OUTPUT".into(), Some(tune::size_text(output)))]);
                 }
-                (settings, preset.and_then(|p| p.console.clone()), preset.map_or("Branch defaults", |p| &p.title).to_owned())
+                (settings, preset.and_then(|p| p.console.clone()), preset.map_or("Branch defaults", |p| &p.title).to_owned(), safe)
             }
         };
+        tune::linux_defaults(&self.hw, OS, safe, &mut settings);
         if let Ok(text) = std::fs::read_to_string(self.dirs.settings_ini()) {
             tune::apply(&mut settings, tune::user_settings(&text));
         }
         if self.quick_overlay.configurable_shortcut {
             let value = if self.cfg.quick_shortcut { "1" } else { "0" };
             tune::apply(&mut settings, vec![(quick::SHORTCUT_ENV.into(), Some(value.into()))]);
+        }
+        if self.quick_overlay.configurable_controls {
+            let value = if self.cfg.custom_controls { "1" } else { "0" };
+            tune::apply(&mut settings, vec![(quick::CONTROLS_ENV.into(), Some(value.into()))]);
         }
         let razda_presets = self.cfg.engine == engine::Engine::Razda4a
             || matches!(self.cfg.engine, engine::Engine::Fork(_)) && !self.fork_presets.is_empty();
@@ -507,17 +574,7 @@ impl App {
         } else {
             console
         };
-        Some(Launch {
-            dirs: self.dirs.clone(),
-            dump,
-            settings,
-            preset,
-            proton: self.proton(),
-            offline: t.offline,
-            gamescope: self.cfg.gamescope,
-            gamescope_display: self.hw.monitor.filter(|_| window_limit == tune::WindowLimit::Display),
-            console,
-        })
+        Some(LaunchSettings { vars: settings, console, preset, window_limit })
     }
 
     fn refresh(&mut self) {

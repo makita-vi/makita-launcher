@@ -1,0 +1,616 @@
+diff --git a/apps/victory/src/fsr_4k.rs b/apps/victory/src/fsr_4k.rs
+index d34fea2..c1c7943 100644
+--- a/apps/victory/src/fsr_4k.rs
++++ b/apps/victory/src/fsr_4k.rs
+@@ -61,20 +61,23 @@ impl FsrPreset {
+         }
+     }
+
+-    pub(super) fn render_size(self) -> [u32; 2] {
+-        [3840.0, 2160.0].map(|size| (size * self.render_scale()) as u32)
++    pub(super) fn render_size(self, output: [u32; 2]) -> [u32; 2] {
++        output.map(|size| (size as f32 * self.render_scale()) as u32)
+     }
+ }
+
+-pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Result<()> {
+-    ensure!(
+-        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+-        "FSR at 4K is unavailable for this retail game build"
+-    );
+-    ensure!(
+-        *field::<16>(image, SDR_MODE)? == STOCK_SDR_MODE,
+-        "Unexpected Series X SDR mode"
+-    );
++pub(super) fn supported(image: &PreparedImage) -> bool {
++    image.original_hash.to_hex().as_str() == RETAIL_BUILD
++}
++
++pub(super) fn prepare_fsr(image: &mut PreparedImage, preset: FsrPreset, output: [u32; 2]) -> Result<()> {
++    ensure!(supported(image), "FSR quality profiles are unavailable for this game build");
++    if output == [3840, 2160] {
++        ensure!(
++            *field::<16>(image, SDR_MODE)? == STOCK_SDR_MODE,
++            "Unexpected Series X SDR mode"
++        );
++    }
+     ensure!(
+         *field::<4>(image, 0x0615_d95c)? == (2.0f32 / 3.0).to_le_bytes(),
+         "Unexpected Series X FSR scene scale"
+@@ -134,9 +137,9 @@ pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Re
+         renderer = 7,
+         preset = preset.name(),
+         quality = preset.mode(),
+-        expected_render = ?preset.render_size(),
+-        output = ?[3840, 2160],
+-        "Selected Series X FSR with the stock 4K frontend"
++        expected_render = ?preset.render_size(output),
++        ?output,
++        "Selected FidelityFX quality profile"
+     );
+     Ok(())
+ }
+@@ -172,7 +175,7 @@ mod tests {
+             let mut image = victory_loader::prepare(&bytes).unwrap();
+             let scanout = *field::<5>(&mut image, 0x0247_ad4a).unwrap();
+             let settings = *field::<8>(&mut image, 0x0580_48d4).unwrap();
+-            prepare_fsr_4k(&mut image, preset).unwrap();
++            prepare_fsr(&mut image, preset, [3840, 2160]).unwrap();
+             assert_eq!(*field::<16>(&mut image, SDR_MODE).unwrap(), STOCK_SDR_MODE);
+             assert_eq!(*field::<5>(&mut image, 0x0247_ad4a).unwrap(), scanout);
+             assert_eq!(*field::<8>(&mut image, 0x0580_48d4).unwrap(), settings);
+@@ -184,7 +187,7 @@ mod tests {
+                 *field::<4>(&mut image, 0x028e_f69b).unwrap(),
+                 u32::from(preset.mode()).to_le_bytes()
+             );
+-            assert_eq!(preset.render_size(), size);
++            assert_eq!(preset.render_size([3840, 2160]), size);
+             let disp = i32::from_le_bytes(*field::<4>(&mut image, 0x028e_f6b6).unwrap());
+             let reference = 0x028e_f6ba_u32.wrapping_add_signed(disp);
+             let scale = f32::from_le_bytes(*field::<4>(&mut image, reference).unwrap());
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index f5fcc9b..d0f6c20 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -145,6 +145,7 @@ pub fn run(
+ ) -> Result<()> {
+     use std::sync::Arc;
+     use victory_hle::{HleResolver, HostPolicy};
++    use victory_hle::modules::fidelityfx;
+     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+
+     if execute {
+@@ -158,9 +159,16 @@ pub fn run(
+         victory_hle::modules::xmem::low_guards::install();
+     }
+     let cfg = victory_core::Config::load()?;
+-    let fsr = fsr_4k::FsrPreset::requested()?;
++    let quality = fidelityfx::load_graphics_settings(&cfg.data_dir).and_then(fsr_4k::FsrPreset::from_name);
++    let fsr = fsr_4k::FsrPreset::requested()?.map(|preset| quality.unwrap_or(preset));
+     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+     let mut prepared = victory_loader::prepare(&original)?;
++    let pc_fsr = std::env::var_os("VICTORY_FSR_PC").is_some_and(|value| value == "1");
++    let fsr_1080 = fsr.is_none() && pc_fsr && matches!(console, Console::SeriesS)
++        && fsr_4k::supported(&prepared)
++        && victory_loader::resolution::asked_output().is_none_or(|size| size == (1920, 1080))
++        && victory_loader::resolution::asked_upscaler() != Some(6);
++    fidelityfx::set_quality_available(fsr_4k::supported(&prepared) && (fsr.is_some() || fsr_1080));
+     let hash = prepared.original_hash.to_hex();
+     match victory_game::identify(&hash) {
+         Some(build) => println!("build          {} ({hash})", build.label),
+@@ -171,12 +179,12 @@ pub fn run(
+     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+     let image = if let Some(preset) = fsr {
+         anyhow::ensure!(matches!(console, Console::SeriesX), "FSR 4K requires Series X mode");
+-        fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
++        fsr_4k::prepare_fsr(&mut prepared, preset, [3840, 2160])?;
+         let dir = cfg.fidelityfx_dir.as_deref().context(
+             "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+         )?;
+         // Select the provider before the first lookup builds the import registry.
+-        victory_hle::modules::fidelityfx::use_host_dir(dir)
++        fidelityfx::use_host_dir(dir)
+             .map_err(anyhow::Error::msg)
+             .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
+         // SAFETY: Windows supports setting the environment across threads.
+@@ -185,15 +193,21 @@ pub fn run(
+         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
+         victory_loader::load(&prepared, &cache)?
+     } else {
+-        if std::env::var_os("VICTORY_FSR_PC").is_some_and(|v| v == "1") {
++        if pc_fsr {
+             let dir = cfg.fidelityfx_dir.as_deref().context(
+                 "VICTORY_FSR_PC=1 requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+             )?;
+-            victory_hle::modules::fidelityfx::use_host_dir(dir)
++            fidelityfx::use_host_dir(dir)
+                 .map_err(anyhow::Error::msg)
+                 .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
+         }
+-        victory_loader::load(&prepared, &images)?
++        if let Some(preset) = quality.filter(|_| fsr_1080) {
++            fsr_4k::prepare_fsr(&mut prepared, preset, [1920, 1080])?;
++            let cache = cfg.cache_subdir(&format!("images/fsr-{}-1080p", preset.name()))?;
++            victory_loader::load(&prepared, &cache)?
++        } else {
++            victory_loader::load(&prepared, &images)?
++        }
+     };
+     // The program is mapped from the copy `load` wrote: the file's bytes
+     // and their patched copy are not read again, and were held for the
+diff --git a/crates/victory-gpu/src/external.rs b/crates/victory-gpu/src/external.rs
+index dc62906..e568424 100644
+--- a/crates/victory-gpu/src/external.rs
++++ b/crates/victory-gpu/src/external.rs
+@@ -83,6 +83,25 @@ pub fn use_frame_generation(dir: &std::path::Path, ml: bool) -> Result<String, S
+     crate::framegen::load(dir, ml)
+ }
+
++/// A FidelityFX swap chain is ready for live changes.
++pub fn frame_generation_proxy_ready() -> bool {
++    crate::framegen::proxy_ready()
++}
++
++/// Change interpolation on the render thread at the next present.
++pub fn request_frame_generation(enabled: bool) {
++    crate::framegen::request(enabled);
++}
++
++pub fn frame_generation_requested() -> bool {
++    crate::framegen::requested()
++}
++
++/// Select the title's ray-traced lighting path before it starts.
++pub fn set_ray_tracing_preference(enabled: bool) {
++    crate::pipeline::set_builder_preference(enabled);
++}
++
+ /// The producer recorded its output on the host's command list.
+ pub fn output_written(resource: This) {
+     crate::texture::host_written(resource);
+diff --git a/crates/victory-gpu/src/framegen.rs b/crates/victory-gpu/src/framegen.rs
+index 6744470..a107340 100644
+--- a/crates/victory-gpu/src/framegen.rs
++++ b/crates/victory-gpu/src/framegen.rs
+@@ -243,6 +243,28 @@ struct Providers {
+
+ static API: OnceLock<Api> = OnceLock::new();
+ static ACTIVE: AtomicBool = AtomicBool::new(false);
++static PROXY_READY: AtomicBool = AtomicBool::new(false);
++static REQUESTED: AtomicBool = AtomicBool::new(true);
++
++pub(crate) fn set_proxy_ready(ready: bool) {
++    if PROXY_READY.swap(ready, Ordering::Relaxed) != ready {
++        crate::quick::changed();
++    }
++}
++
++pub(crate) fn proxy_ready() -> bool {
++    PROXY_READY.load(Ordering::Relaxed)
++}
++
++pub(crate) fn requested() -> bool {
++    REQUESTED.load(Ordering::Relaxed)
++}
++
++pub(crate) fn request(enabled: bool) {
++    if REQUESTED.swap(enabled, Ordering::Relaxed) != enabled {
++        tracing::info!(enabled, "FidelityFX frame generation preference changed");
++    }
++}
+
+ /// Whether frame generation is actively doubling frames on the presenter right now.
+ pub(crate) fn active() -> bool {
+@@ -699,6 +721,11 @@ impl Presentation {
+         ACTIVE.store(false, Ordering::Relaxed);
+     }
+
++    pub(crate) fn pause(&mut self, chain: &IDXGISwapChain3) {
++        let _ = take_inputs();
++        self.disable(chain);
++    }
++
+     fn config(&self, chain: &IDXGISwapChain3, armed: bool, display: [u32; 2], hudless: Resource) -> Configure {
+         let generator = self.generator.as_deref().filter(|_| armed);
+         Configure {
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 9d0a33f..cc271f1 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -11590,10 +11590,14 @@ impl Host {
+             // Frame generation reads the last submitted upscale's depth, motion,
+             // and HUD-less base scene in this list, before Present inserts frames.
+             let generated = match &mut p.framegen {
+-                Some(fg) => {
++                Some(fg) if crate::framegen::requested() => {
+                     let hudless = fg.capture_hudless(&self.device, copy, texture, state, [width, height]);
+                     fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame, hudless.as_ref())
+                 }
++                Some(fg) => {
++                    fg.pause(&p.swap_chain);
++                    false
++                }
+                 None => false,
+             };
+             let gpu_slot = crate::phase2_prof::gpu_stamp_present(&self.device, &self.queue, list);
+@@ -11721,6 +11725,7 @@ impl Host {
+             };
+             let copy = self.new_list()?;
+             copy.close();
++            crate::framegen::set_proxy_ready(framegen.is_some());
+             tracing::info!(
+                 width,
+                 height,
+diff --git a/crates/victory-hle/src/modules/fidelityfx.rs b/crates/victory-hle/src/modules/fidelityfx.rs
+index ae8d99d..6d8d0f3 100644
+--- a/crates/victory-hle/src/modules/fidelityfx.rs
++++ b/crates/victory-hle/src/modules/fidelityfx.rs
+@@ -24,6 +24,8 @@ use std::ptr::{null, null_mut};
+ use std::sync::{Arc, Mutex, OnceLock};
+
+ use victory_gpu::object::Object;
++
++mod graphics;
+ use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+ use windows::core::Interface;
+
+@@ -244,17 +246,7 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
+         );
+     }
+     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
+-    // AMD frame generation on the upscaled frames
+-    // (`VICTORY_FIDELITYFX_FRAMEGEN=1` analytical 3.x, `4` ML 4.0.2 with title camera).
+-    #[cfg(windows)]
+-    if let Ok(mode) = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN")
+-        && matches!(mode.as_str(), "1" | "4")
+-    {
+-        match victory_gpu::external::use_frame_generation(dir, mode == "4") {
+-            Ok(dll) => tracing::info!(dll, mode, "FidelityFX: frame generation on the title's upscaled frames"),
+-            Err(why) => tracing::warn!("FidelityFX frame generation: {why}; off"),
+-        }
+-    }
++    graphics::initialize(dir);
+     Ok(())
+ }
+
+@@ -263,6 +255,19 @@ pub fn serving() -> bool {
+     HOST.get().is_some()
+ }
+
++/// Read per-engine graphics preferences before the title initializes.
++pub fn load_graphics_settings(data_dir: &Path) -> Option<&'static str> {
++    graphics::load_settings(data_dir)
++}
++
++pub fn set_quality_available(available: bool) {
++    graphics::set_quality_available(available);
++}
++
++pub(super) fn register_quick_settings() {
++    graphics::register(HOST.get().map(|host| host.provider_name.clone()));
++}
++
+ fn load(dir: &Path) -> Result<(Host, String), String> {
+     use std::os::windows::ffi::OsStrExt;
+     use windows_sys::Win32::System::LibraryLoader::{
+@@ -745,6 +750,7 @@ fn record_dispatch(
+         unsafe { t.GetDesc() }.Format.0
+     }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
+     dispatch.list = list.commands().as_raw();
++    graphics::apply_sharpness(&mut dispatch.settings);
+     // SAFETY: the PC dispatch on host objects. The context is live and locked.
+     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
+     if code == OK {
+@@ -774,6 +780,8 @@ fn record_dispatch(
+                     output = ?output_size,
+                     jitter = ?title.jitter,
+                     mv_scale = ?title.motion_scale,
++                    sharpening = dispatch.settings[0] & 0xff != 0,
++                    sharpness = f32::from_bits(dispatch.settings[1]),
+                     frame_ms = f(2),
+                     pre_exp = f(3),
+                     reset = title.settings[4] & 0xff != 0,
+diff --git a/crates/victory-hle/src/modules/gameinput/menu.rs b/crates/victory-hle/src/modules/gameinput/menu.rs
+index 4a93222..c614356 100644
+--- a/crates/victory-hle/src/modules/gameinput/menu.rs
++++ b/crates/victory-hle/src/modules/gameinput/menu.rs
+@@ -64,6 +64,7 @@ pub(super) fn register() {
+         victory_gpu::quick::add_page(Box::new(MousePage));
+         victory_gpu::quick::add_page(Box::new(KeysPage { vehicle: false }));
+         victory_gpu::quick::add_page(Box::new(KeysPage { vehicle: true }));
++        crate::modules::fidelityfx::register_quick_settings();
+     });
+ }
+
+diff --git a/crates/victory-hle/src/modules/fidelityfx/graphics.rs b/crates/victory-hle/src/modules/fidelityfx/graphics.rs
+new file mode 100644
+index 0000000..b474839
+--- /dev/null
++++ b/crates/victory-hle/src/modules/fidelityfx/graphics.rs
+@@ -0,0 +1,286 @@
++use std::fs;
++use std::io::{self, Write};
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU8, Ordering};
++use std::sync::{Mutex, OnceLock};
++
++use victory_gpu::{external, quick};
++
++const GAME_DEFAULT: u8 = 11;
++const FRAMEGEN_DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
++const QUALITIES: [Option<&str>; 4] = [None, Some("quality"), Some("balanced"), Some("performance")];
++static SHARPNESS: AtomicU8 = AtomicU8::new(GAME_DEFAULT);
++static SETTINGS: OnceLock<Mutex<Settings>> = OnceLock::new();
++
++#[derive(Clone, Copy)]
++struct Preferences {
++    sharpness: u8,
++    framegen: Option<bool>,
++    quality: usize,
++    ray_tracing: Option<bool>,
++}
++
++impl Preferences {
++    fn parse(text: &str) -> Self {
++        let mut prefs = Self { sharpness: GAME_DEFAULT, framegen: None, quality: 0, ray_tracing: None };
++        for line in text.lines() {
++            let Some((key, value)) = line.split_once('=') else { continue };
++            match (key.trim(), value.trim()) {
++                ("sharpness", value) => {
++                    if let Some(level) = value.parse::<u8>().ok().filter(|&level| level <= GAME_DEFAULT) {
++                        prefs.sharpness = level;
++                    }
++                }
++                ("frame_generation", "on") => prefs.framegen = Some(true),
++                ("frame_generation", "off") => prefs.framegen = Some(false),
++                ("quality", value) => {
++                    if let Some(index) = QUALITIES.iter().position(|&name| name == Some(value)) {
++                        prefs.quality = index;
++                    }
++                }
++                ("ray_tracing", "on") => prefs.ray_tracing = Some(true),
++                ("ray_tracing", "off") => prefs.ray_tracing = Some(false),
++                _ => {}
++            }
++        }
++        prefs
++    }
++
++    fn save(self, path: &Path) -> io::Result<()> {
++        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
++        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
++        let result = (|| {
++            writeln!(file, "sharpness={}", self.sharpness)?;
++            if let Some(enabled) = self.framegen {
++                writeln!(file, "frame_generation={}", on_off(enabled))?;
++            }
++            if let Some(quality) = QUALITIES[self.quality] {
++                writeln!(file, "quality={quality}")?;
++            }
++            if let Some(enabled) = self.ray_tracing {
++                writeln!(file, "ray_tracing={}", on_off(enabled))?;
++            }
++            file.sync_all()
++        })();
++        drop(file);
++        let result = result.and_then(|()| fs::rename(&temp, path));
++        if result.is_err() {
++            let _ = fs::remove_file(&temp);
++        }
++        result
++    }
++}
++
++struct Settings {
++    path: Option<PathBuf>,
++    prefs: Preferences,
++    framegen_dll: bool,
++    startup_framegen: bool,
++    quality_available: bool,
++    startup_ray_tracing: bool,
++}
++
++pub(super) fn load_settings(data_dir: &Path) -> Option<&'static str> {
++    let mut path = Some(std::env::var_os("VICTORY_GRAPHICS_SETTINGS")
++        .map(PathBuf::from).unwrap_or_else(|| data_dir.join("fidelityfx.ini")));
++    let prefs = match path.as_deref().map(fs::read_to_string) {
++        Some(Ok(text)) => Preferences::parse(&text),
++        Some(Err(error)) if error.kind() != io::ErrorKind::NotFound => {
++            tracing::warn!(%error, "FidelityFX graphics preferences could not be read");
++            path = None;
++            Preferences::parse("")
++        }
++        _ => Preferences::parse(""),
++    };
++    SHARPNESS.store(prefs.sharpness, Ordering::Relaxed);
++    let startup_ray_tracing = prefs.ray_tracing.unwrap_or_else(|| {
++        std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|value| value == "1")
++    });
++    external::set_ray_tracing_preference(startup_ray_tracing);
++    let _ = SETTINGS.set(Mutex::new(Settings {
++        path,
++        prefs,
++        framegen_dll: false,
++        startup_framegen: false,
++        quality_available: false,
++        startup_ray_tracing,
++    }));
++    QUALITIES[prefs.quality]
++}
++
++pub(super) fn set_quality_available(available: bool) {
++    if let Some(settings) = SETTINGS.get() {
++        settings.lock().unwrap_or_else(|e| e.into_inner()).quality_available = available;
++    }
++}
++
++pub(super) fn initialize(dir: &Path) {
++    let Some(settings) = SETTINGS.get() else { return };
++    let mut settings = settings.lock().unwrap_or_else(|e| e.into_inner());
++    // Preserve the configured generator when the menu enables it. Otherwise
++    // start with the analytical generator (mode 1).
++    let mode = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN").unwrap_or_default();
++    let startup_framegen = settings.prefs.framegen.unwrap_or(matches!(mode.as_str(), "1" | "4"));
++    external::request_frame_generation(startup_framegen);
++    if startup_framegen {
++        let mode = if mode == "4" { "4" } else { "1" };
++        match external::use_frame_generation(dir, mode == "4") {
++            Ok(dll) => tracing::info!(dll, mode, "FidelityFX: frame generation on the title's upscaled frames"),
++            Err(why) => tracing::warn!("FidelityFX frame generation: {why}; off"),
++        }
++    }
++    settings.framegen_dll = dir.join(FRAMEGEN_DLL).is_file();
++    settings.startup_framegen = startup_framegen;
++}
++
++pub(super) fn register(provider: Option<String>) {
++    if SETTINGS.get().is_some() {
++        quick::add_page(Box::new(GraphicsPage(provider)));
++    }
++}
++
++fn on_off(enabled: bool) -> &'static str {
++    if enabled { "on" } else { "off" }
++}
++
++struct GraphicsPage(Option<String>);
++
++impl quick::Page for GraphicsPage {
++    fn title(&self) -> String {
++        "Graphics".into()
++    }
++
++    fn rows(&self) -> Vec<quick::Row> {
++        let settings = SETTINGS.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
++        let sharpness = match settings.prefs.sharpness {
++            GAME_DEFAULT => "Game default".into(),
++            level => format!("{}%", level * 10),
++        };
++        let mut rows = if let Some(provider) = &self.0 {
++            vec![
++                quick::Row::note(format!("FSR upscaler {provider}")),
++                quick::Row::choice("FSR sharpness", sharpness),
++            ]
++        } else {
++            vec![quick::Row::note("PC FSR inactive"), quick::Row::note("")]
++        };
++        if external::frame_generation_proxy_ready() {
++            rows.push(quick::Row::choice("Frame generation", on_off(external::frame_generation_requested())));
++        } else if settings.framegen_dll && settings.path.is_some() {
++            let next = settings.prefs.framegen.unwrap_or(settings.startup_framegen);
++            rows.push(quick::Row::choice("Frame gen (next launch)", on_off(next)));
++        } else {
++            rows.push(quick::Row::note("Frame generation unavailable"));
++        }
++        if settings.quality_available && settings.path.is_some() {
++            rows.push(quick::Row::choice("FSR quality next launch", QUALITIES[settings.prefs.quality].unwrap_or("Preset default")));
++        } else {
++            rows.push(quick::Row::note("FSR quality unavailable for this mode"));
++        }
++        if settings.path.is_some() {
++            rows.push(quick::Row::choice("Ray tracing next launch", on_off(settings.prefs.ray_tracing.unwrap_or(settings.startup_ray_tracing))));
++            rows.push(quick::Row::note("Ray tracing is experimental"));
++        }
++        if settings.startup_framegen && !external::frame_generation_proxy_ready() {
++            rows.push(quick::Row::note("Frame gen unavailable in this run"));
++        }
++        rows
++    }
++
++    fn step(&self, row: usize, by: i32) -> Option<String> {
++        let mut settings = SETTINGS.get()?.lock().unwrap_or_else(|e| e.into_inner());
++        let mut prefs = settings.prefs;
++        let live = match row {
++            1 if self.0.is_some() => {
++                prefs.sharpness = (i32::from(prefs.sharpness) + by)
++                    .rem_euclid(i32::from(GAME_DEFAULT) + 1) as u8;
++                true
++            }
++            2 if external::frame_generation_proxy_ready() => {
++                prefs.framegen = Some(!external::frame_generation_requested());
++                true
++            }
++            2 if settings.framegen_dll && settings.path.is_some() => {
++                prefs.framegen = Some(!prefs.framegen.unwrap_or(settings.startup_framegen));
++                false
++            }
++            3 if settings.quality_available && settings.path.is_some() => {
++                prefs.quality = (prefs.quality as i32 + by).rem_euclid(QUALITIES.len() as i32) as usize;
++                false
++            }
++            4 if settings.path.is_some() => {
++                prefs.ray_tracing = Some(!prefs.ray_tracing.unwrap_or(settings.startup_ray_tracing));
++                false
++            }
++            _ => return None,
++        };
++        let saved = settings.path.as_deref().is_some_and(|path| match prefs.save(path) {
++            Ok(()) => true,
++            Err(error) => {
++                tracing::warn!(%error, "FidelityFX graphics preferences could not be saved");
++                false
++            }
++        });
++        if live || saved {
++            settings.prefs = prefs;
++        }
++        if live {
++            if row == 1 {
++                SHARPNESS.store(prefs.sharpness, Ordering::Relaxed);
++            } else if let Some(enabled) = prefs.framegen {
++                external::request_frame_generation(enabled);
++            }
++        }
++        Some(match (live, saved) {
++            (true, true) => "APPLIED LIVE AND SAVED",
++            (true, false) => "APPLIED FOR THIS SESSION",
++            (false, true) => "SAVED FOR NEXT LAUNCH",
++            (false, false) => "COULD NOT SAVE GRAPHICS SETTINGS",
++        }.into())
++    }
++}
++
++pub(super) fn apply_sharpness(settings: &mut [u32; 10]) {
++    override_sharpness(settings, SHARPNESS.load(Ordering::Relaxed));
++}
++
++fn override_sharpness(settings: &mut [u32; 10], level: u8) {
++    if level != GAME_DEFAULT {
++        // enableSharpening is a C bool. Leave the rest of the word intact.
++        settings[0] = (settings[0] & !0xff) | u32::from(level != 0);
++        settings[1] = (f32::from(level) / 10.0).to_bits();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn reads_only_valid_preferences() {
++        let prefs = Preferences::parse("sharpness=6\nframe_generation=off\nquality=balanced\nray_tracing=on\nsharpness=200\n");
++        assert_eq!(prefs.sharpness, 6);
++        assert_eq!(prefs.framegen, Some(false));
++        assert_eq!(QUALITIES[prefs.quality], Some("balanced"));
++        assert_eq!(prefs.ray_tracing, Some(true));
++        assert_eq!(Preferences::parse("").sharpness, GAME_DEFAULT);
++    }
++
++    #[test]
++    fn sharpness_preserves_the_title_values_by_default_and_overrides_only_rcas() {
++        let mut original = [7; 10];
++        original[0] = 0x12345601;
++        original[1] = 0.25_f32.to_bits();
++        let mut settings = original;
++        override_sharpness(&mut settings, GAME_DEFAULT);
++        assert_eq!(settings, original);
++
++        for (level, enabled, strength) in [(0, 0, 0.0_f32), (5, 1, 0.5), (10, 1, 1.0)] {
++            let mut settings = original;
++            override_sharpness(&mut settings, level);
++            assert_eq!(settings[0], 0x12345600 | enabled);
++            assert_eq!(settings[1], strength.to_bits());
++            assert_eq!(settings[2..], original[2..]);
++        }
++    }
++}

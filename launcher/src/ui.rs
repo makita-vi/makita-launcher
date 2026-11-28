@@ -13,6 +13,7 @@ use crate::tune::{Level, Tuning, WindowLimit, size_text};
 use crate::{App, Updater, forks, game, input, prompts, saves, sys, update};
 
 use crate::paint::{self, ACCENT, BG, BORDER, CARD, DEEP, FAINT, HOVER, MUTED, PANEL, PRESS, RAISED, TEXT};
+mod advanced;
 const GOOD: Color32 = Color32::from_rgb(92, 214, 150);
 const INFO: Color32 = Color32::from_rgb(132, 170, 255);
 const WARN: Color32 = Color32::from_rgb(240, 182, 92);
@@ -25,7 +26,7 @@ pub enum Page {
     #[default]
     Play,
     Forks,
-    Performance,
+    Settings,
     Controls,
     Saves,
     Tweaks,
@@ -38,16 +39,19 @@ pub enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 12] = [Page::Play, Page::Forks, Page::Performance, Page::Controls, Page::Saves, Page::Tweaks, Page::WarmUp, Page::Benchmarks, Page::System, Page::Log, Page::Updates, Page::Donate];
+    const ALL: [Page; 12] = [Page::Play, Page::Forks, Page::Settings, Page::Controls, Page::Saves, Page::Tweaks, Page::WarmUp, Page::Benchmarks, Page::System, Page::Log, Page::Updates, Page::Donate];
     /// `--page NAME` (screenshots, shortcuts).
     pub fn named(name: &str) -> Page {
+        if name.eq_ignore_ascii_case("performance") || name.eq_ignore_ascii_case("advanced") {
+            return Page::Settings;
+        }
         Page::ALL.into_iter().find(|p| p.label().replace('-', "").eq_ignore_ascii_case(&name.replace('-', ""))).unwrap_or_default()
     }
     fn label(self) -> &'static str {
         match self {
             Page::Play => "Play",
             Page::Forks => "Forks",
-            Page::Performance => "Performance",
+            Page::Settings => "Settings",
             Page::Controls => "Controls",
             Page::Saves => "Saves",
             Page::Tweaks => "Tweaks",
@@ -65,7 +69,7 @@ impl Page {
         match self {
             Page::Play => "",
             Page::Forks => "Build Victory forks from GitHub or GitLab and choose which one to play.",
-            Page::Performance => "Window, resolution, upscaling and engine presets.",
+            Page::Settings => "Window, resolution, upscaling and engine presets.",
             Page::Controls => "Mouse feel, key bindings and hotkeys.",
             Page::Saves => "Your progress, its backups, and saves from other Victory forks.",
             Page::Tweaks => "Optional extras for the game.",
@@ -80,7 +84,7 @@ impl Page {
 
     /// The sidebar, in groups: playing, extras, the launcher itself.
     const NAV: [&'static [Page]; 3] = [
-        &[Page::Play, Page::Forks, Page::Performance, Page::Controls, Page::Saves, Page::WarmUp],
+        &[Page::Play, Page::Forks, Page::Settings, Page::Controls, Page::Saves, Page::WarmUp],
         &[Page::Tweaks, Page::Benchmarks, Page::System],
         &[Page::Log, Page::Updates, Page::Donate],
     ];
@@ -352,13 +356,19 @@ fn output_picker(ui: &mut egui::Ui, id: &str, selected: &mut Option<(u32, u32)>,
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.monitor_known
-            && let Some(size) = ctx.input(|i| i.viewport().monitor_size)
-        {
+        if let Some(size) = ctx.input(|i| i.viewport().monitor_size) {
             let ppp = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
-            self.hw.monitor = Some(((size.x * ppp) as u32, (size.y * ppp) as u32));
-            self.refresh_recommendation();
-            self.monitor_known = true;
+            let size = ((size.x * ppp) as u32, (size.y * ppp) as u32);
+            if size.0 > 0 && size.1 > 0 && self.hw.monitor != Some(size) {
+                self.hw.monitor = Some(size);
+                self.refresh_recommendation();
+                self.refresh();
+            }
+        }
+        match self.startup_action.take() {
+            Some(crate::StartupAction::Play) => self.play(),
+            Some(crate::StartupAction::WarmUp) => self.warm_up(false),
+            None => {}
         }
         if let Some(rx) = &self.picker
             && let Ok(picked) = rx.try_recv()
@@ -431,7 +441,7 @@ impl eframe::App for App {
                 match self.page {
                     Page::Play => self.play_page(ui),
                     Page::Forks => self.forks_page(ui),
-                    Page::Performance => self.performance_page(ui),
+                    Page::Settings => self.settings_page(ui),
                     Page::Controls => self.controls_page(ui),
                     Page::Saves => self.saves_page(ui),
                     Page::Tweaks => self.tweaks_page(ui),
@@ -643,7 +653,7 @@ impl App {
             ui.add_space(6.0);
             self.pc_facts(ui);
             if current == Engine::Razda4a && self.cfg.last_failed(current) {
-                status_line(ui, Level::Warn, "The last session ended with an error. Safe Mode is available in Performance.");
+                status_line(ui, Level::Warn, "The last session ended with an error. Safe Mode is available in Settings.");
             }
         } else if self.fork_job.is_some() {
             eyebrow(ui, "SETTING UP");
@@ -1003,14 +1013,25 @@ impl App {
         });
     }
 
-    fn performance_page(&mut self, ui: &mut egui::Ui) {
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        if let Some(tab) = segmented(ui, &["General", "Advanced"], usize::from(self.advanced.open)) {
+            self.advanced.open = tab == 1;
+        }
+        ui.add_space(18.0);
+        if self.advanced.open {
+            self.advanced_page(ui);
+            return;
+        }
         if !self.dirs.has(self.cfg.engine) {
             self.engine_overview(ui);
             return;
         }
         if let Engine::Fork(id) = self.cfg.engine {
-            self.fork_performance(ui, id);
+            self.fork_settings(ui, id);
             return;
+        }
+        if self.cfg.engine == Engine::Razda4a {
+            self.fork_auto_card(ui, self.cfg.razda4a.preset.is_empty());
         }
         self.game_window_card(ui, true);
         if self.cfg.engine == Engine::Razda4a {
@@ -1019,7 +1040,6 @@ impl App {
             }
             self.razda4a_picture_card(ui);
             self.razda4a_card(ui);
-            self.exact_settings_card(ui, "settings-razda4a.ini");
             return;
         }
         if self.quick_overlay.picture {
@@ -1102,22 +1122,22 @@ impl App {
             self.cfg.tuning = t;
             self.cfg.save(&self.dirs);
         }
-        self.exact_settings_card(ui, "settings.ini");
     }
 
-    fn fork_performance(&mut self, ui: &mut egui::Ui, id: u64) {
+    fn fork_settings(&mut self, ui: &mut egui::Ui, id: u64) {
         let Some(fork) = self.selected_fork() else { return };
         let features = fork.features.clone();
+        let mut choice = self.cfg.forks.get(&id).cloned().unwrap_or_default();
+        self.fork_auto_card(ui, choice.preset.is_empty());
         if features.window || cfg!(not(windows)) {
             self.game_window_card(ui, features.window);
         }
-        let mut choice = self.cfg.forks.get(&id).cloned().unwrap_or_default();
         let original = choice.clone();
         if !self.fork_presets.is_empty() {
-            let vram = self.hw.gpu().map_or(0, |gpu| gpu.vram);
-            let name = crate::engine::pick(&self.fork_presets, &choice.preset, vram).map(|preset| preset.title.as_str());
+            let name = self.pick_preset(&self.fork_presets, &choice.preset).map_or("Branch default", |preset| preset.title.as_str());
+            let label = if choice.preset.is_empty() { format!("Auto ({name})") } else { name.to_owned() };
             card(ui, "Branch presets", "Settings are read from the repository’s RAZDA4A launch profiles.", |ui| {
-                egui::ComboBox::from_id_salt("fork-preset").selected_text(name.unwrap_or("Auto")).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("fork-preset").selected_text(label).show_ui(ui, |ui| {
                     ui.selectable_value(&mut choice.preset, String::new(), "Auto");
                     for preset in &self.fork_presets {
                         ui.selectable_value(&mut choice.preset, preset.file.clone(), &preset.title);
@@ -1127,8 +1147,9 @@ impl App {
         }
         if features.output {
             let help = if self.quick_overlay.picture { "Used when Quick settings leaves the output at Game default." } else { "Applies at the next launch." };
+            let default = if self.auto_fork_tuning(&choice.preset).is_some() { "Auto" } else { "Branch default" };
             card(ui, "Render resolution", help, |ui| {
-                output_picker(ui, "fork-output", &mut choice.output, "Branch default", None);
+                output_picker(ui, "fork-output", &mut choice.output, default, None);
             });
         }
         if self.quick_overlay.picture {
@@ -1138,7 +1159,22 @@ impl App {
             self.cfg.forks.insert(id, choice);
             self.cfg.save(&self.dirs);
         }
-        self.exact_settings_card(ui, &format!("settings-{}.ini", Engine::Fork(id).id()));
+    }
+
+    fn fork_auto_card(&mut self, ui: &mut egui::Ui, preset_is_auto: bool) {
+        let help = if preset_is_auto {
+            "Uses your CPU, memory, GPU and display to set supported launch defaults."
+        } else {
+            "Select the Auto preset to apply hardware-based settings."
+        };
+        card(ui, "Hardware tuning", "", |ui| {
+            row(ui, "Tune automatically", help, |ui| {
+                if toggle(ui, &mut self.cfg.auto_fork_tuning).changed() {
+                    self.cfg.save(&self.dirs);
+                    self.refresh();
+                }
+            });
+        });
     }
 
     fn game_window_card(&mut self, ui: &mut egui::Ui, window_limit_available: bool) {
@@ -1149,12 +1185,18 @@ impl App {
                 (&mut self.cfg.makita_window_limit, default)
             }
             Engine::Razda4a => {
-                let default = self.razda4a_preset().and_then(|p| p.get("VICTORY_WINDOW_MAX"))
+                let default = if self.auto_fork_tuning(&self.cfg.razda4a.preset).is_some() {
+                    "Auto".into()
+                } else { self.razda4a_preset().and_then(|p| p.get("VICTORY_WINDOW_MAX"))
                     .and_then(crate::tune::parse_size)
-                    .map_or_else(|| "Preset default".to_owned(), |size| format!("Preset ({})", size_text(size)));
+                    .map_or_else(|| "Preset default".to_owned(), |size| format!("Preset ({})", size_text(size))) };
                 (&mut self.cfg.razda4a.window_limit, default)
             }
-            Engine::Fork(id) => (&mut self.cfg.forks.entry(id).or_default().window, "Branch default".into()),
+            Engine::Fork(id) => {
+                let choice = self.cfg.forks.entry(id).or_default();
+                let default = if self.cfg.auto_fork_tuning && choice.preset.is_empty() { "Auto" } else { "Branch default" };
+                (&mut choice.window, default.into())
+            }
         };
         let old_limit = *limit;
         let old_gamescope = self.cfg.gamescope;
@@ -1186,32 +1228,11 @@ impl App {
         }
     }
 
-    /// `file`: this engine's own settings file (`Dirs::settings_ini`).
-    fn exact_settings_card(&mut self, ui: &mut egui::Ui, file: &str) {
-        card(ui, "Advanced", "", |ui| {
-            row(ui, "Launch variables", &format!("What the game is started with. VICTORY_ lines in {file} replace these."), |ui| {
-                if ui.button(format!("Edit {file}")).clicked() {
-                    sys::open(&self.dirs.settings_ini());
-                }
-            });
-            egui::CollapsingHeader::new(RichText::new("Show current values").color(MUTED)).id_salt("exact-settings").show_unindented(ui, |ui| {
-                if let Some(l) = self.launch() {
-                    let text: String = l.settings.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
-                    egui::Frame::new().fill(DEEP).corner_radius(8).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(text.trim_end()).monospace().size(11.5).color(MUTED)).selectable(true));
-                    });
-                }
-            });
-        });
-    }
-
     /// RAZDA4A's bundled presets.
     fn razda4a_card(&mut self, ui: &mut egui::Ui) {
-        let vram = self.hw.gpu().map_or(0, |g| g.vram);
-        let auto_pick = crate::engine::pick(&self.presets, "", vram).map(|p| p.title.clone()).unwrap_or_default();
+        let auto_pick = self.pick_preset(&self.presets, "").map(|p| p.title.clone()).unwrap_or_default();
         let mut c = self.cfg.razda4a.clone();
-        card(ui, "RAZDA4A XEN preset", "Auto selects Safe Mode on cards with less than 14 GiB of dedicated VRAM.", |ui| {
+        card(ui, "RAZDA4A XEN preset", "", |ui| {
             let presets = self.presets.clone();
             let width = ui.available_width();
             if preset(ui, width, c.preset.is_empty(), "Auto", &format!("Now: {auto_pick}")) {
@@ -1241,6 +1262,7 @@ impl App {
     fn razda4a_picture_card(&mut self, ui: &mut egui::Ui) {
         let chosen = self.razda4a_preset().cloned();
         let mut c = self.cfg.razda4a.clone();
+        let auto = self.auto_fork_tuning(&c.preset).is_some();
         card(ui, "Render resolution and FSR", "Applies at the next launch.", |ui| {
             let Some(p) = &chosen else {
                 status_line(ui, Level::Stop, "No preset found in razda4a/: reinstall.");
@@ -1271,15 +1293,16 @@ impl App {
                 });
             });
             let fixed = c.active_fsr_4k(p).map(|_| (3840, 2160));
-            let default = match p.get("VICTORY_OUTPUT").and_then(crate::quick::parse_output) {
-                Some(size) => format!("Preset ({})", size_text(size)),
-                None if p.console.as_deref() == Some("series-s") => "Preset (1080p)".to_owned(),
-                None => "Preset default".to_owned(),
+            let default = match (auto, p.get("VICTORY_OUTPUT").and_then(crate::quick::parse_output)) {
+                (true, _) => "Auto".to_owned(),
+                (_, Some(size)) => format!("Preset ({})", size_text(size)),
+                _ if p.console.as_deref() == Some("series-s") => "Preset (1080p)".to_owned(),
+                _ => "Preset default".to_owned(),
             };
             row(ui, "Game output resolution", if fixed.is_some() { "Fixed at 3840x2160 by the selected FSR mode." } else { "The resolution the game outputs after upscaling." }, |ui| {
                 output_picker(ui, "razda-output", &mut c.output, &default, fixed);
             });
-            let mut fg = fsr && c.framegen.unwrap_or(p.on("VICTORY_FIDELITYFX_FRAMEGEN"));
+            let mut fg = fsr && c.framegen.unwrap_or(!auto && p.on("VICTORY_FIDELITYFX_FRAMEGEN"));
             row(ui, "Frame generation", "Requires PC FSR. Generates frames between rendered frames.", |ui| {
                 ui.add_enabled_ui(fsr, |ui| {
                     if toggle(ui, &mut fg).changed() {
@@ -1288,7 +1311,7 @@ impl App {
                 });
             });
             if c.fsr.is_some() || c.fsr_4k.is_some() || c.framegen.is_some() {
-                if ui.button("Use the preset's FSR settings").clicked() {
+                if ui.button("Reset FSR settings").clicked() {
                     c.fsr = None;
                     c.fsr_4k = None;
                     c.framegen = None;
@@ -1386,6 +1409,15 @@ impl App {
             card(ui, "Keyboard and mouse", "Makita did not find support for input.ini in this branch.", |_| {});
             return;
         }
+        if self.quick_overlay.configurable_controls {
+            row(ui, "Use saved controls", "Off starts with the engine's default bindings and mouse settings. Applies at the next launch.", |ui| {
+                if toggle(ui, &mut self.cfg.custom_controls).changed() {
+                    self.cfg.save(&self.dirs);
+                }
+            });
+        } else if self.selected_fork().is_some() {
+            ui.label(RichText::new("Rebuild this fork to check for support for switching to default controls.").color(MUTED));
+        }
         let in_game = self.in_game_shortcut();
         let result = self.controls.get_or_insert_with(|| input::Editor::load(&self.dirs));
         let editor = match result {
@@ -1405,7 +1437,9 @@ impl App {
         ui.horizontal(|ui| {
             ui.set_min_height(36.0);
             let dirty = editor.dirty();
-            let help = if in_game {
+            let help = if self.quick_overlay.configurable_controls && !self.cfg.custom_controls {
+                "Your saved controls will apply when Use saved controls is on."
+            } else if in_game {
                 "Saved changes apply at launch. Press F6 in the game to edit controls live."
             } else {
                 "Saved changes apply at the next launch."

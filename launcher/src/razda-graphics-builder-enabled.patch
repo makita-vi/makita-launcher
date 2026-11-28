@@ -1,0 +1,22 @@
+diff --git i/crates/victory-gpu/src/pipeline.rs w/crates/victory-gpu/src/pipeline.rs
+index 6857a1e..02e9c2c 100644
+--- i/crates/victory-gpu/src/pipeline.rs
++++ w/crates/victory-gpu/src/pipeline.rs
+@@ -441,7 +441,16 @@ pub(crate) fn builder_rests(why: &'static str) {
+ /// Whether the software ray-tracing structure builder (`VICTORY_BVH_BUILDER=1`) is enabled.
+ pub fn bvh_builder_enabled() -> bool {
+     static ALLOWED: OnceLock<bool> = OnceLock::new();
+-    *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
++    BUILDER_PREFERENCE.get().copied().unwrap_or_else(|| {
++        *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
++    })
++}
++
++static BUILDER_PREFERENCE: OnceLock<bool> = OnceLock::new();
++
++#[cfg(windows)]
++pub(crate) fn set_builder_preference(enabled: bool) {
++    let _ = BUILDER_PREFERENCE.set(enabled);
+ }
+ 
+ fn should_skip_bvh_builder_rt_off(skip_when_off: bool, bvh_builder_env: bool) -> bool {

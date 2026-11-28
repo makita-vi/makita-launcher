@@ -1,0 +1,31 @@
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index eefb0b9..be4a453 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -443,7 +443,10 @@ pub(crate) fn builder_rests(why: &'static str) {
+ #[cfg(windows)]
+ pub(crate) fn builder_runs() -> bool {
+     static ALLOWED: OnceLock<bool> = OnceLock::new();
+-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
++    if !*ALLOWED.get_or_init(|| {
++        BUILDER_PREFERENCE.get().copied()
++            .unwrap_or_else(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
++    }) {
+         return false;
+     }
+     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+@@ -473,6 +476,14 @@ pub(crate) fn builder_runs() -> bool {
+     true
+ }
+
++#[cfg(windows)]
++static BUILDER_PREFERENCE: OnceLock<bool> = OnceLock::new();
++
++#[cfg(windows)]
++pub(crate) fn set_builder_preference(enabled: bool) {
++    let _ = BUILDER_PREFERENCE.set(enabled);
++}
++
+ /// Whether a console program can store to buffer memory: it has a buffer,
+ /// typed-buffer, scalar-memory, flat or global store or atomic, or code
+ /// that is not all known (an instruction of those kinds outside our table,

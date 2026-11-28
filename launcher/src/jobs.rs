@@ -15,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::diagnostics::{self, Capture, Mode, TimedCapture};
 use crate::engine::Engine;
-use crate::game::{Launch, os};
+use crate::forks;
+use crate::game::{Dirs, Launch, os};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Task {
@@ -117,6 +118,8 @@ pub struct Status {
     pub full_pipelines: bool,
     /// The selected set was prepared for this build.
     pub pipelines_ready: bool,
+    /// The shader step will bring pipelines over from another build's cache.
+    pub seed_pipelines: bool,
     /// Linux only.
     pub fast_wine: Option<bool>,
     pub fast_wine_possible: bool,
@@ -151,6 +154,99 @@ fn pipeline_marker(l: &Launch, full: bool) -> String {
     format!("{}\nruntime={runtime:?}\nknown={known:?}\nearly={early:?}\nfull={full}\n", warm_build(l))
 }
 
+/// What a new build takes from another's `pipelines` folder: the title's
+/// pipelines and what was learned about them. Not the lists of those already
+/// made or refused (`warm-done.txt`, `warm-bad.txt`): the new engine finds
+/// that out itself.
+const SEEDED_PIPELINES: [&str; 5] =
+    ["known-pipelines.bin", "known-shaders.bin", "early-pipelines.txt", "static-samplers.txt", "slow-pipelines.txt"];
+
+fn empty_dir(path: &Path) -> bool {
+    fs::read_dir(path).map_or(true, |mut entries| entries.next().is_none())
+}
+
+/// Another engine's cache folder, laid out as `Dirs::with_engine` does.
+fn cache_of(d: &Dirs, engine: Engine) -> Option<PathBuf> {
+    if cfg!(windows) {
+        Some(d.state.join(format!("cache-{}", engine.id())))
+    } else {
+        Some(d.cache.parent()?.parent()?.join(engine.id()).join("game"))
+    }
+}
+
+/// A fork with no cache yet starts from another one's of a repository with the
+/// same name (RAZDA4A's branches and personal copies): the same repository
+/// first, then the one used last. The shader step that copies it then
+/// translates again whatever came from a different translator.
+fn cache_donor(l: &Launch) -> Option<(forks::Installed, PathBuf)> {
+    let d = &l.dirs;
+    if !matches!(d.engine, Engine::Fork(_)) || !empty_dir(&d.cache.join("shaders")) || d.pipelines().join("known-pipelines.bin").exists() {
+        return None;
+    }
+    let name = |url: &str| url.trim_end_matches('/').trim_end_matches(".git").rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    let own = forks::Installed::read(&d.state, d.engine)?.source;
+    forks::list(&d.state)
+        .into_iter()
+        .filter(|other| other.engine != d.engine && name(&other.source.url) == name(&own.url))
+        .filter_map(|other| cache_of(d, other.engine).map(|cache| (other, cache)))
+        .filter(|(_, cache)| !empty_dir(&cache.join("shaders")))
+        .max_by_key(|(other, cache)| {
+            let used = ["prepared-shaders.txt", "pipelines/known-pipelines.bin"]
+                .into_iter()
+                .filter_map(|file| file_stamp(&cache.join(file))?.1)
+                .max();
+            (other.source.url == own.url, used)
+        })
+}
+
+fn copy_tree(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    let fail = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    fs::create_dir_all(to).map_err(|e| fail(to, e))?;
+    for entry in fs::read_dir(from).map_err(|e| fail(from, e))? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("stopped".into());
+        }
+        let entry = entry.map_err(|e| fail(from, e))?;
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        if entry.file_type().map_err(|e| fail(&source, e))?.is_dir() {
+            copy_tree(&source, &target, cancel)?;
+        } else {
+            // On btrfs and XFS the copy shares the data until either side changes it.
+            fs::copy(&source, &target).map_err(|e| fail(&source, e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies one cache's shaders and pipeline lists into an empty one. All of it
+/// is copied aside first, so a stopped copy leaves the cache empty.
+fn seed_cache(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    let staging = to.join("seeding");
+    let _ = fs::remove_dir_all(&staging);
+    let result = (|| {
+        copy_tree(&from.join("shaders"), &staging.join("shaders"), cancel)?;
+        let pipelines = to.join("pipelines");
+        fs::create_dir_all(staging.join("pipelines")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&pipelines).map_err(|e| e.to_string())?;
+        let mut copied = Vec::new();
+        for name in SEEDED_PIPELINES {
+            let source = from.join("pipelines").join(name);
+            if source.is_file() {
+                fs::copy(&source, staging.join("pipelines").join(name)).map_err(|e| format!("{name}: {e}"))?;
+                copied.push(name);
+            }
+        }
+        for name in copied {
+            fs::rename(staging.join("pipelines").join(name), pipelines.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        }
+        // Windows does not rename onto a folder, even an empty one.
+        let _ = fs::remove_dir(to.join("shaders"));
+        fs::rename(staging.join("shaders"), to.join("shaders")).map_err(|e| e.to_string())
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
 pub fn status(l: &Launch, full: bool) -> Status {
     let d = &l.dirs;
     let read = |name: &str| fs::read_to_string(d.cache.join(name)).unwrap_or_default();
@@ -163,7 +259,12 @@ pub fn status(l: &Launch, full: bool) -> Status {
     let can_patch = linux && !fast && shipped_wineserver_runs(&d.shipped_wineserver());
     let installed = can_patch && same_file(&crate::game::fast_proton_dir().join("files/bin/wineserver"), &d.shipped_wineserver());
     let features = l.fork_features();
+    let seed_pipelines = cache_donor(l).is_some_and(|(_, cache)| {
+        let pipelines = cache.join("pipelines");
+        (full && pipelines.join("known-pipelines.bin").is_file()) || file_stamp(&pipelines.join("early-pipelines.txt")).is_some_and(|f| f.0 > 0)
+    });
     Status {
+        seed_pipelines,
         shaders_supported: features.as_ref().is_none_or(|f| f.shaders),
         pipelines_supported: features.as_ref().is_none_or(|f| f.pipelines),
         shaders_ready: read("prepared-shaders.txt") == shader_marker(l),
@@ -211,7 +312,8 @@ pub fn due(s: &Status) -> Vec<Task> {
     if s.shaders_supported && !s.shaders_ready {
         t.push(Task::Shaders);
     }
-    if s.pipelines_supported && !s.pipelines_ready && s.has_pipelines() {
+    let seeded = s.seed_pipelines && t.contains(&Task::Shaders);
+    if s.pipelines_supported && !s.pipelines_ready && (s.has_pipelines() || seeded) {
         t.push(Task::Pipelines);
     }
     t
@@ -325,6 +427,14 @@ impl Worker {
                 Ok(())
             }
             Task::Shaders => {
+                if let Some((other, cache)) = cache_donor(l) {
+                    self.say(format!("copying the shader cache of {} ({})", other.source.url, other.source.branch));
+                    match seed_cache(&cache, &d.cache, &self.cancel) {
+                        Ok(()) => self.say("shader cache copied"),
+                        Err(e) if self.cancel.load(Ordering::Relaxed) => return Err(e),
+                        Err(e) => self.say(format!("could not copy it, so this starts empty: {e}")),
+                    }
+                }
                 let mut args = vec![os("shaders"), os("--jobs"), self.plan.shader_jobs.to_string().into()];
                 args.push(l.game_path(crate::game::SHADERS));
                 let marker = shader_marker(l);
@@ -778,6 +888,74 @@ mod tests {
         let updated = status(&launch, true);
         assert!(!updated.shaders_ready);
         assert!(!updated.pipelines_ready);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_new_fork_starts_from_a_related_cache() {
+        let root = std::env::temp_dir().join(format!("makita-seed-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let state = root.join("state");
+        // A fork's id comes from its address and branch, so read it back from the build.
+        let install = |url: &str, branch: &str| {
+            let source = forks::Source::parse(url, branch).unwrap();
+            let engine = source.id();
+            let dir = state.join("forks").join(engine.id()).join("current");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("victory.exe"), "MZ").unwrap();
+            fs::write(dir.join("build.txt"), format!("repository {}\nbranch {}\ncommit abc\nfeatures shaders pipelines\n", source.url, source.branch)).unwrap();
+            engine
+        };
+        let old = install("https://github.com/one/RAZDA4A-XEN.git", "dev");
+        let new = install("https://github.com/two/RAZDA4A-XEN.git", "fix");
+        let unrelated = install("https://github.com/one/Other.git", "dev");
+        let cache = |engine: Engine| if cfg!(windows) { state.join(format!("cache-{}", engine.id())) } else { root.join(engine.id()).join("game") };
+        for engine in [old, unrelated] {
+            fs::create_dir_all(cache(engine).join("shaders/00")).unwrap();
+            fs::create_dir_all(cache(engine).join("pipelines")).unwrap();
+            fs::write(cache(engine).join("shaders/00/entry"), engine.id()).unwrap();
+            for file in ["known-pipelines.bin", "known-shaders.bin", "warm-done.txt", "warm-bad.txt"] {
+                fs::write(cache(engine).join("pipelines").join(file), file).unwrap();
+            }
+        }
+        fs::create_dir_all(cache(new).join("shaders")).unwrap();
+        let launch = Launch {
+            dump: root.join("dump"),
+            dirs: Dirs {
+                engine: new,
+                app: root.join("app"),
+                state: state.clone(),
+                cache: cache(new),
+                data: root.join("data"),
+                logs: root.join("logs"),
+                lock: root.join(".lock"),
+                bin: root.join("bin"),
+                prefix: root.join("pfx"),
+                mesa: root.join("mesa"),
+            },
+            settings: Vec::new(),
+            preset: String::new(),
+            proton: None,
+            offline: false,
+            gamescope: false,
+            gamescope_display: None,
+            console: None,
+        };
+        let planned = due(&status(&launch, true));
+        assert!(planned.contains(&Task::Shaders) && planned.contains(&Task::Pipelines));
+        let (donor, from) = cache_donor(&launch).unwrap();
+        assert_eq!(donor.engine, old);
+
+        assert!(seed_cache(&from, &cache(new), &AtomicBool::new(true)).is_err());
+        assert!(cache_donor(&launch).is_some(), "a stopped copy leaves the cache empty");
+
+        seed_cache(&from, &cache(new), &AtomicBool::new(false)).unwrap();
+        assert_eq!(fs::read_to_string(cache(new).join("shaders/00/entry")).unwrap(), old.id());
+        assert!(cache(new).join("pipelines/known-shaders.bin").is_file());
+        assert!(!cache(new).join("pipelines/warm-done.txt").exists());
+        assert!(!cache(new).join("pipelines/warm-bad.txt").exists());
+        assert!(!cache(new).join("seeding").exists());
+        assert!(cache_donor(&launch).is_none(), "a cache with content is never replaced");
         fs::remove_dir_all(root).unwrap();
     }
 

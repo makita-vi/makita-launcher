@@ -8,12 +8,14 @@ use std::path::{Path, PathBuf};
 use crate::game::Dirs;
 
 pub const SHORTCUT_ENV: &str = "VICTORY_QUICK_SHORTCUT";
+pub const CONTROLS_ENV: &str = "VICTORY_CUSTOM_CONTROLS";
 
 #[derive(Default)]
 pub struct Overlay {
     pub available: bool,
     pub picture: bool,
     pub configurable_shortcut: bool,
+    pub configurable_controls: bool,
 }
 
 impl Overlay {
@@ -23,7 +25,12 @@ impl Overlay {
         let has = |marker: &[u8]| binary.windows(marker.len()).any(|bytes| bytes == marker);
         let picture = has(b"Makita quick settings:") && has(b"QUICK SETTINGS");
         let available = picture || has(b"MAKITA CONTROL SETTINGS");
-        Self { available, picture, configurable_shortcut: available && has(SHORTCUT_ENV.as_bytes()) }
+        Self {
+            available,
+            picture,
+            configurable_shortcut: available && has(SHORTCUT_ENV.as_bytes()),
+            configurable_controls: has(CONTROLS_ENV.as_bytes()),
+        }
     }
 }
 

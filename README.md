@@ -31,9 +31,9 @@ On builds with guided setup, the launcher starts building **RAZDA4A XEN `dev`** 
 
 - **Controls** edits the shared `input.ini` on compatible builds. Set mouse sensitivity, Y-axis inversion, smoothing, dead zone, response curve, cursor capture, and the Default or Classic control scheme. Configure on-foot, vehicle, and Classic bindings, add multiple keys to a binding, and set cursor-release and vehicle-layout hotkeys. **Ctrl+S** saves the launcher edits for the next launch.
 - **F6** opens the in-game overlay on supported builds. Use the arrow keys to select and change values, **Tab** to switch pages, and **Esc** to close. Use **Enter** to rebind, **Shift+Enter** to add a key, and **Delete** to clear a binding or return a vehicle override to its inherited binding. **Win+R** can also open the overlay on supported setups.
-- A launcher-built, compatible **RAZDA4A XEN `dev`** build gets the **Mouse**, **Keys on foot**, and **Keys in vehicle** pages. Changes apply during play and save to `input.ini`. Rebuild an existing source build to add the port. The in-game settings link on **Play** opens the desktop **Controls** page for this engine.
+- Makita Launcher checks every source fork for compatibility with the **Mouse**, **Keys on foot**, and **Keys in vehicle** pages. Changes apply during play and save to `input.ini`. Rebuild an existing source fork to add the overlay and the launcher switches. The build log shows which patches the branch accepted.
 - The full **Makita picture overlay** can change FSR 1 scaling, sharpening, and the FPS counter during play. Output resolution, upscaler, and render scale apply on the next launch. Frame generation can be toggled live when the game started with it. Its experimental built-in FSR 4 mode uses 1080p output. The launcher's picture settings share `quick.ini` with the engine. With the launcher focused, **F6** opens the corresponding settings view when the shortcut is enabled.
-- Use the **In-game shortcut** control on **Play** to disable **F6** and **Win+R** on the next launch for builds that support the preference. The launcher button for settings stays available.
+- In **Controls**, turn off **Use saved controls** to start with the engine's default bindings and mouse settings. On **Play**, turn off **In-game shortcut** to disable **F6** and **Win+R**. Both settings apply at the next launch on builds that support them.
 
 ## Saves
 
@@ -45,10 +45,13 @@ Every engine and fork you play from the launcher shares one save folder. **Saves
 
 ## Performance and warm-up
 
-- **Performance** exposes the selected fork's supported window size limit, fit-to-display option, output resolution, and launch presets. On Linux, **Use Gamescope** enables a fullscreen session with relative mouse capture when Gamescope is installed.
-- **RAZDA4A XEN** can read launch presets from the repository. When the launcher has release-branch support, it also fetches the official presets and FidelityFX runtime from `main`. With PC FSR enabled on a compatible source build, press **F6** and use **Tab** to reach **Graphics**. Use **Left** and **Right** to change **FSR sharpness** for the current session. Changes apply immediately. **Game default** restores the title's sharpening. The legacy RAZDA4A build offers preset selection, FSR upscaling and quality controls, output resolution, and frame generation. **F3** toggles its performance panel.
+- **Settings → General** exposes the selected fork's supported window size limit, fit-to-display option, output resolution, and launch presets. On Linux, **Use Gamescope** enables a fullscreen session with relative mouse capture when Gamescope is installed.
+- **Tune automatically** uses detected CPU threads, RAM and swap, GPU and VRAM, and display size when a fork uses the **Auto** preset. It can choose Safe Mode, cap the window and output sizes, and size the pipeline worker pool. Frame generation and ray tracing start off when the selected auto preset exposes those switches. Named presets, manual controls, saved in-game graphics choices, and per-engine settings files keep their precedence.
+- **RAZDA4A XEN** can read launch presets from the repository. When the launcher has release-branch support, it also fetches the official presets and FidelityFX runtime from `main`. On a compatible source build, press **F6** and use **Tab** to reach **Graphics**. It shows the active PC FSR provider and saves live sharpening changes per fork. Frame generation switches live when the session has a FidelityFX swap chain. Otherwise an available generator can be enabled for the next launch. Supported FSR quality modes and experimental ray-traced lighting apply at the next launch. **F3** toggles the performance panel.
+- On Linux, the launcher replaces two preset values at launch. With an AMD card, `VICTORY_CARD_AWAKE` is turned off. Outside Safe Mode, `VICTORY_THIN_THREADS` is raised to suit processors with many threads. Set either one in the engine's settings file to choose your own value.
 - **Legacy Makita** offers hardware-based **Auto** tuning and a **Custom** mode with Safe Mode, ray tracing where supported, an FPS counter, experimental 60 FPS menus, pipeline preload, extra texture upload time, and mapped VRAM and card buffer controls. On Linux, its offline option uses a network namespace where supported.
-- **Advanced** shows the active launch variables and opens the engine's settings file. Add `VICTORY_NAME=value` entries to override launch values, or leave a value empty to clear one. Managed forks have their own `settings-fork-….ini`. FidelityFX DLLs can be staged from the source or build output, and `VICTORY_FIDELITYFX_DIR` can point to a local runtime.
+- **Settings → Advanced** searches and edits Victory launch variables. Select a variable to see its launch value and choose **Inherit**, **Override**, or **Unset**. Save writes to the selected engine's settings file. Type a complete `VICTORY_` name to add a custom variable. Each fork has its own `settings-fork-….ini`. FidelityFX DLLs can be staged from source or build output, and `VICTORY_FIDELITYFX_DIR` can point to a local runtime.
+- Each fork branch keeps its own shader cache through updates and rebuilds. When a newly added branch or copy has none, the shader warm-up starts from a copy of the cache of another fork whose repository has the same name.
 - **Warm-up** checks the game files, prepares the Wine prefix on Linux, translates shaders, and builds recorded pipelines where supported. Run it manually or automatically before play. **Every known pipeline** builds the expanded set when available. **Redo everything** resets preparation markers after a driver update. You can open the cache folder or minimize the launcher during play while it keeps logging.
 
 ## Tweaks
@@ -95,7 +98,7 @@ Linux packages should place the x64 Windows SDK redistributable `d3dcompiler_47.
 
 | Launcher argument | Action |
 | --- | --- |
-| `--page <name>` | Open a page such as `play`, `forks`, `controls`, or `updates`. |
+| `--page <name>` | Open a page such as `play`, `forks`, `settings`, `advanced`, or `updates`. |
 | `--engine <id>`, `--choose-dump`, `--play` | Select an installed engine, pick a game folder, or start playing. |
 | `--warmup`, `--precompile` | Run warm-up or mark shader and pipeline preparation due again. |
 | `--safe`, `--ray-tracing` | Start with the corresponding legacy Makita settings. |

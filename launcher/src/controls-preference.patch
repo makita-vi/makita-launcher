@@ -1,0 +1,13 @@
+diff --git a/crates/victory-hle/src/modules/gameinput/menu.rs b/crates/victory-hle/src/modules/gameinput/menu.rs
+--- a/crates/victory-hle/src/modules/gameinput/menu.rs
++++ b/crates/victory-hle/src/modules/gameinput/menu.rs
+@@ -23,8 +23,8 @@
+ /// The layout file: `VICTORY_INPUT`, else `input.ini` in the data folder,
+ /// written with the defaults when it is missing.
+ fn load() -> Live {
+     let path = std::env::var_os("VICTORY_INPUT").map(PathBuf::from).or_else(|| {
+         std::env::var_os("VICTORY_DATA_DIR").map(|d| std::path::Path::new(&d).join("input.ini"))
+-    });
++    }).filter(|_| std::env::var_os("VICTORY_CUSTOM_CONTROLS").is_none_or(|value| value != "0"));
+     let text = match &path {
+         None => DEFAULT.to_owned(),

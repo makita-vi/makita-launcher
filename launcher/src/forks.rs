@@ -79,7 +79,7 @@ impl Source {
         self.url.rsplit('/').next().unwrap_or(&self.url).trim_end_matches(".git")
     }
 
-    fn id(&self) -> Engine {
+    pub(crate) fn id(&self) -> Engine {
         let mut hash = Sha256::new();
         hash.update(self.url.as_bytes());
         hash.update([0]);
@@ -387,17 +387,64 @@ impl Build<'_> {
             return Err("This repository has no Cargo.toml at its root. Choose a branch containing Victory's source.".into());
         }
         let mut features = Features::scan(&tree);
-        if tree.join("crates/victory-gpu/src/quick.rs").is_file() {
-            self.apply_patch(&tree, &work.join("quick-shortcut.patch"), include_str!("quick-shortcut.patch"), "in-game shortcut preference")?;
-        } else if source.url.trim_end_matches(".git").eq_ignore_ascii_case(engine::RAZDA4A_URL)
+        let quick = tree.join("crates/victory-gpu/src/quick.rs");
+        let overlay_patch = if tree.join("crates/victory-hle/src/modules/gameinput/layout.rs").is_file() {
+            concat!(include_str!("victory-settings-overlay.patch"), include_str!("razda-controls-native.patch"))
+        } else {
+            concat!(include_str!("victory-settings-overlay.patch"), include_str!("razda-controls.patch"))
+        };
+        let added_overlay = !quick.is_file()
             && self.apply_patch(
-                &tree, &work.join("razda-controls.patch"), include_str!("razda-controls.patch"), "Makita control settings for RAZDA4A",
-            )?
-        {
-            features.controls = true;
-            self.apply_patch(
-                &tree, &work.join("razda-fsr-sharpness.patch"), include_str!("razda-fsr-sharpness.patch"), "live FSR sharpness for RAZDA4A",
+                &tree, &work.join("makita-controls.patch"), overlay_patch, "Makita controls and settings overlay",
             )?;
+        if added_overlay {
+            features.controls = true;
+        } else if quick.is_file() && !contains(&quick, crate::quick::SHORTCUT_ENV) {
+            self.apply_patch(&tree, &work.join("quick-shortcut.patch"), include_str!("quick-shortcut.patch"), "in-game shortcut preference")?;
+        }
+        // Newer branches moved the builder switch into `bvh_builder_enabled`.
+        let graphics_patch = if contains(&tree.join("crates/victory-gpu/src/pipeline.rs"), "fn bvh_builder_enabled") {
+            concat!(include_str!("razda-graphics.patch"), include_str!("razda-graphics-builder-enabled.patch"))
+        } else {
+            concat!(include_str!("razda-graphics.patch"), include_str!("razda-graphics-builder.patch"))
+        };
+        if features.fidelityfx
+            && tree.join("crates/victory-hle/src/modules/gameinput/menu.rs").is_file()
+            && !contains(&tree.join("crates/victory-hle/src/modules/fidelityfx/graphics.rs"), "VICTORY_GRAPHICS_SETTINGS")
+            && !self.apply_patch(
+                &tree, &work.join("razda-graphics.patch"), graphics_patch, "in-game FidelityFX settings",
+            )?
+            && added_overlay
+        {
+            self.apply_patch(
+                &tree, &work.join("razda-fsr-sharpness.patch"), include_str!("razda-fsr-sharpness.patch"), "live FSR sharpness",
+            )?;
+        }
+        let framegen = tree.join("crates/victory-gpu/src/framegen.rs");
+        if features.fidelityfx && contains(&framegen, "static REQUESTED: AtomicBool") {
+            self.apply_patch(
+                &tree, &work.join("razda-framegen-idle.patch"), include_str!("razda-framegen-idle.patch"),
+                "FidelityFX frame generation work gating",
+            )?;
+        }
+        if features.controls {
+            let menu = tree.join("crates/victory-hle/src/modules/gameinput/menu.rs");
+            let (file, patch) = if menu.is_file() {
+                (menu, include_str!("controls-preference.patch"))
+            } else {
+                (tree.join("crates/victory-hle/src/modules/gameinput.rs"), include_str!("controls-preference-native.patch"))
+            };
+            if !contains(&file, crate::quick::CONTROLS_ENV) {
+                self.apply_patch(&tree, &work.join("controls-preference.patch"), patch, "keyboard and mouse preference")?;
+            }
+        }
+        if cfg!(not(windows)) {
+            for (file, place, text, label) in linux_patches(&tree) {
+                self.apply_patch(&tree, &work.join(file), text, label)?;
+                if !contains(&tree.join(place.file), place.marker) {
+                    writeln!(self.log, "WARNING: building without {label}").map_err(|e| e.to_string())?;
+                }
+            }
         }
         tools::toolchain(self, &tree)?;
         // RAZDA4A keeps its launch presets and the FidelityFX runtime on its release branch.
@@ -463,6 +510,20 @@ impl Build<'_> {
         .map_err(|e| e.to_string())?;
         // Keep display metadata separate from build.txt, which keys warm-up.
         fs::write(staged.join("commit.txt"), commit_details).map_err(|e| e.to_string())?;
+        let variables = git().current_dir(&tree).args([
+            "grep", "--untracked", "-I", "-h", "-o", "-E", "\"VICTORY_[A-Z0-9_]+\"", "--",
+            ":(glob)crates/**/src/**/*.rs", ":(glob)apps/**/src/**/*.rs",
+        ]).output().map_err(|error| format!("Reading Victory settings: {error}"))?;
+        if variables.status.success() {
+            let text = String::from_utf8_lossy(&variables.stdout);
+            let names: std::collections::BTreeSet<_> = text.lines().map(|line| line.trim_matches('"'))
+                .filter(|name| crate::advanced::valid_name(name)).collect();
+            fs::write(staged.join(crate::advanced::CATALOG_FILE), names.into_iter().collect::<Vec<_>>().join("\n"))
+                .map_err(|error| format!("Staging Victory settings: {error}"))?;
+        } else if variables.status.code() != Some(1) {
+            writeln!(self.log, "Could not read Victory settings: {}", String::from_utf8_lossy(&variables.stderr))
+                .map_err(|error| error.to_string())?;
+        }
         publish(&root.join(id.id()), &staged).map_err(|e| format!("Installing the build: {e}"))?;
         Ok(id)
     }
@@ -524,6 +585,32 @@ fn git() -> Command {
     cmd.env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "Never");
     crate::sys::no_window(&mut cmd);
     cmd
+}
+
+/// Where a patch goes, and what is in that file once it is there.
+struct Place {
+    file: &'static str,
+    marker: &'static str,
+}
+
+/// Engine changes for Linux that this branch has a place for and does not have yet.
+fn linux_patches(tree: &Path) -> Vec<(&'static str, Place, &'static str, &'static str)> {
+    let thin = Place { file: "crates/victory-gpu/src/list/thin.rs", marker: "VICTORY_THIN_WANTED_FIRST" };
+    let awake = Place { file: "crates/victory-gpu/src/host/awake.rs", marker: "fn left_out" };
+    [
+        ("linux-thin-wanted-first.patch", thin, include_str!("linux-thin-wanted-first.patch"), "submitted lists first (Linux)"),
+        ("linux-card-awake.patch", awake, include_str!("linux-card-awake.patch"), "no card-awake queue under Wine on AMD (Linux)"),
+    ]
+    .into_iter()
+    .filter(|(_, place, _, _)| {
+        let file = tree.join(place.file);
+        file.is_file() && !contains(&file, place.marker)
+    })
+    .collect()
+}
+
+fn contains(path: &Path, marker: &str) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| text.contains(marker))
 }
 
 fn git_value(tree: &Path, args: &[&str]) -> Result<String, String> {
@@ -700,6 +787,33 @@ mod tests {
         assert_eq!(new.commit_time, Some(1795856313));
         assert_eq!(new.commit_subject.as_deref(), Some("Fix renderer startup"));
         fs::remove_dir_all(state).unwrap();
+    }
+
+    /// The Linux patches go onto a checkout (`RAZDA4A_TREE=<dir>`), are there
+    /// after, and are not tried again.
+    #[test]
+    fn linux_patches_apply_once() {
+        let empty = std::env::temp_dir().join(format!("makita-no-tree-{}", std::process::id()));
+        assert!(linux_patches(&empty).is_empty());
+        let Ok(from) = std::env::var("RAZDA4A_TREE") else { return };
+        let tree = std::env::temp_dir().join(format!("makita-linux-patches-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tree);
+        let patches = linux_patches(Path::new(&from));
+        assert_eq!(patches.len(), 2);
+        for (_, place, _, _) in &patches {
+            let to = tree.join(place.file);
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::copy(Path::new(&from).join(place.file), to).unwrap();
+        }
+        for (file, place, text, label) in patches {
+            let patch = tree.join(file);
+            fs::write(&patch, text).unwrap();
+            let out = git().current_dir(&tree).arg("apply").arg(&patch).output().unwrap();
+            assert!(out.status.success(), "{label}: {}", String::from_utf8_lossy(&out.stderr));
+            assert!(contains(&tree.join(place.file), place.marker), "{label}");
+        }
+        assert!(linux_patches(&tree).is_empty());
+        fs::remove_dir_all(tree).unwrap();
     }
 
     #[test]

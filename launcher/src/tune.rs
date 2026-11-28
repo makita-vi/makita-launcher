@@ -1,8 +1,7 @@
 //! The settings the game is started with, and the ones this PC should get.
 //!
-//! Every value here is one the fork was measured with (scripts/play.ps1,
-//! run/play_victory_7900xtx.sh and the HANDOFF notes); the launcher only
-//! chooses between them by what the hardware is.
+//! Legacy Makita uses the measured launch profiles. Source forks keep their
+//! own presets, with hardware-based defaults for supported settings.
 
 use crate::hw::{GB, Hardware};
 
@@ -148,6 +147,71 @@ pub struct Recommendation {
     /// Workers for `victory shaders` and `victory warm`.
     pub shader_jobs: usize,
     pub warm_jobs: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForkTuning {
+    pub prefer_safe: bool,
+    output: Option<(u32, u32)>,
+    window: Option<(u32, u32)>,
+    pipeline_workers: Option<usize>,
+}
+
+pub fn recommend_fork(hw: &Hardware) -> ForkTuning {
+    let ram = hw.memory.ram;
+    let commit = ram.saturating_add(hw.memory.swap);
+    let threads = hw.cpu.threads.max(1);
+    let memory_constrained = ram > 0 && (ram < 24 * GB || commit < 48 * GB);
+    let prefer_safe = memory_constrained || hw.gpu().is_some_and(|gpu| {
+        !gpu.discrete || !gpu.mesh_shaders || gpu.vram < 14 * GB
+    });
+    let cap = hw.gpu().map(|gpu| {
+        if prefer_safe || threads < 8 {
+            (1280, 720)
+        } else if gpu.vram < 16 * GB || threads < 12 {
+            (1664, 936)
+        } else {
+            (1920, 1080)
+        }
+    });
+    let monitor = hw.monitor.filter(|&(w, h)| w > 0 && h > 0);
+    let window = cap.map(|(w, h)| monitor.map_or((w, h), |(mw, mh)| (w.min(mw), h.min(mh))));
+    let output = window.and_then(|(w, h)| crate::quick::OUTPUTS.into_iter().find(|&(ow, oh)| ow <= w && oh <= h));
+    let pipeline_workers = (ram > 0).then(|| (threads / 4).min((ram / (6 * GB)) as usize).clamp(1, 8));
+    ForkTuning { prefer_safe, output, window, pipeline_workers }
+}
+
+impl ForkTuning {
+    pub fn apply(self, settings: &mut Vec<(String, String)>, window_supported: bool, output_supported: bool, safe_preset: bool) {
+        let get = |key| settings.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str());
+        let mut changes = Vec::new();
+        let mut set = |key: &str, value: String| changes.push((key.to_owned(), Some(value)));
+        if let Some(window) = self.window.filter(|_| window_supported) {
+            set("VICTORY_WINDOW_MAX", size_text(window));
+        }
+        // The game's FidelityFX path is verified at 1080p. The 4K profile
+        // owns its output and console choice. Scale the window independently.
+        if let Some(output) = self.output.filter(|_| output_supported)
+            && !get("VICTORY_FSR_4K").is_some_and(|value| crate::engine::Fsr4k::parse(value).is_some())
+        {
+            let pc_fsr = get("VICTORY_FSR_PC") == Some("1") && get("VICTORY_UPSCALER") != Some("6");
+            set("VICTORY_OUTPUT", size_text(if pc_fsr { crate::quick::FSR4_OUTPUT } else { output }));
+        }
+        if let Some(workers) = self.pipeline_workers
+            && let Some(preset) = get("VICTORY_PIPELINE_WORKERS").and_then(|value| value.parse::<usize>().ok())
+        {
+            let workers = if safe_preset { preset.clamp(1, workers) } else { workers };
+            set("VICTORY_PIPELINE_WORKERS", workers.to_string());
+        }
+        // Hardware alone does not establish enough sustained render FPS for
+        // interpolation. Saved graphics settings still take precedence.
+        for key in ["VICTORY_FIDELITYFX_FRAMEGEN", "VICTORY_BVH_BUILDER"] {
+            if get(key).is_some() {
+                set(key, "0".into());
+            }
+        }
+        apply(settings, changes);
+    }
 }
 
 /// The cap on the window by card class; never above the monitor.
@@ -361,6 +425,33 @@ pub fn settings(t: &Tuning, os: Os) -> Vec<(String, String)> {
     all.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
 }
 
+/// What Linux starts with instead of a preset's Windows values. The player's
+/// own settings go over these, so this comes before them.
+pub fn linux_defaults(hw: &Hardware, os: Os, safe: bool, settings: &mut Vec<(String, String)>) {
+    if os != Os::Linux {
+        return;
+    }
+    let value = |name: &str| settings.iter().find(|(n, _)| n == name).map(|(_, v)| v.trim().to_owned());
+    let mut changes = Vec::new();
+    // RADV has no queue for transfers alone: vkd3d-proton gives D3D12's copy
+    // queues the few compute queues this keeps busy. The compute queue faults
+    // seen on Navi 31 came with it on (not shown to be its doing).
+    if hw.gpu().is_some_and(|g| g.vendor == 0x1002) && value("VICTORY_CARD_AWAKE").is_some_and(|v| v != "0") {
+        changes.push(("VICTORY_CARD_AWAKE".to_owned(), Some("0".to_owned())));
+    }
+    // The presets' 4 to 6 threads are for 6 cores; 4 were busy all frame on 16.
+    // Only raised, and left alone where the build chooses. Wine's memory guards
+    // slow down with more threads, hence the limit.
+    let threads = (hw.cpu.threads * 5 / 16).min(10);
+    if !safe
+        && value("VICTORY_THIN").as_deref() == Some("1")
+        && value("VICTORY_THIN_THREADS").and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| n < threads)
+    {
+        changes.push(("VICTORY_THIN_THREADS".to_owned(), Some(threads.to_string())));
+    }
+    apply(settings, changes);
+}
+
 /// `settings.ini`: `VICTORY_NAME=value` lines. `None` removes a setting.
 pub fn user_settings(text: &str) -> Vec<(String, Option<String>)> {
     text.trim_start_matches('\u{feff}')
@@ -452,6 +543,61 @@ mod tests {
     }
 
     #[test]
+    fn fork_tuning_uses_vram_commit_threads_and_display() {
+        let mut hw = pc(24, 24, 32, 32);
+        let auto = recommend_fork(&hw);
+        assert!(!auto.prefer_safe);
+        assert_eq!(auto.output, Some((1920, 1080)));
+        assert_eq!(auto.pipeline_workers, Some(5));
+
+        hw.monitor = Some((1366, 768));
+        let auto = recommend_fork(&hw);
+        assert_eq!(auto.output, Some((1280, 720)));
+        assert_eq!(auto.window, Some((1366, 768)));
+
+        hw.monitor = None;
+        hw.gpus[0].vram = 15 * GB;
+        assert_eq!(recommend_fork(&hw).output, Some((1664, 936)));
+        hw.gpus[0].vram = 12 * GB;
+        assert!(recommend_fork(&hw).prefer_safe);
+
+        hw.gpus[0].vram = 24 * GB;
+        hw.cpu.threads = 8;
+        hw.memory.swap = 0;
+        let auto = recommend_fork(&hw);
+        assert!(auto.prefer_safe);
+        assert_eq!(auto.output, Some((1280, 720)));
+        assert_eq!(auto.pipeline_workers, Some(2));
+        hw.gpus.clear();
+        assert_eq!(recommend_fork(&hw).output, None);
+    }
+
+    #[test]
+    fn fork_tuning_respects_supported_options_and_explicit_overrides() {
+        let mut hw = pc(8, 0, 16, 48);
+        hw.cpu.threads = 8;
+        let auto = recommend_fork(&hw);
+        let mut settings = Vec::new();
+        auto.apply(&mut settings, false, false, true);
+        assert!(settings.is_empty());
+        apply(&mut settings, user_settings(
+            "VICTORY_FSR_PC=1\nVICTORY_FIDELITYFX_FRAMEGEN=1\nVICTORY_BVH_BUILDER=1\nVICTORY_PIPELINE_WORKERS=4\n",
+        ));
+        auto.apply(&mut settings, true, true, true);
+        assert_eq!(get(&settings, "VICTORY_OUTPUT"), Some("1920x1080"));
+        assert_eq!(get(&settings, "VICTORY_WINDOW_MAX"), Some("1280x720"));
+        assert_eq!(get(&settings, "VICTORY_PIPELINE_WORKERS"), Some("2"));
+        assert_eq!(get(&settings, "VICTORY_FIDELITYFX_FRAMEGEN"), Some("0"));
+        assert_eq!(get(&settings, "VICTORY_BVH_BUILDER"), Some("0"));
+        apply(&mut settings, user_settings("VICTORY_OUTPUT=2560x1440\nVICTORY_FIDELITYFX_FRAMEGEN=1\n"));
+        assert_eq!(get(&settings, "VICTORY_OUTPUT"), Some("2560x1440"));
+        assert_eq!(get(&settings, "VICTORY_FIDELITYFX_FRAMEGEN"), Some("1"));
+        apply(&mut settings, user_settings("VICTORY_FSR_4K=balanced\n"));
+        auto.apply(&mut settings, true, true, true);
+        assert_eq!(get(&settings, "VICTORY_OUTPUT"), Some("2560x1440"));
+    }
+
+    #[test]
     fn windows_keeps_play_ps1_bus_settings() {
         let r = recommend(&pc(24, 24, 64, 0), Os::Windows, false);
         assert_eq!((r.tuning.bar_mb, r.tuning.card_buffers_min_kb), (0, 0));
@@ -505,6 +651,48 @@ mod tests {
         assert_eq!(get(&s, "VICTORY_D3D12_DRED"), None);
         assert_eq!(get(&s, "VICTORY_COMMITTED_QUERY"), Some("1"));
         assert_eq!(get(&s, "VICTORY_PIPELINE_PRELOAD_LIMIT"), Some("2048"));
+    }
+
+    #[test]
+    fn linux_defaults_replace_preset_values_but_not_the_players() {
+        let preset = || {
+            user_settings("VICTORY_CARD_AWAKE=1\nVICTORY_THIN=1\nVICTORY_THIN_THREADS=4\n")
+                .into_iter()
+                .filter_map(|(n, v)| Some((n, v?)))
+                .collect::<Vec<_>>()
+        };
+        let run = |hw: &Hardware, os, safe, mut s: Vec<(String, String)>| {
+            linux_defaults(hw, os, safe, &mut s);
+            s
+        };
+        let mut hw = pc(24, 24, 32, 32);
+        let s = run(&hw, Os::Linux, false, preset());
+        assert_eq!(get(&s, "VICTORY_CARD_AWAKE"), Some("0"));
+        assert_eq!(get(&s, "VICTORY_THIN_THREADS"), Some("10"));
+        assert_eq!(s.len(), 3);
+        // The player's file comes after.
+        let mut mine = s;
+        apply(&mut mine, user_settings("VICTORY_CARD_AWAKE=1\nVICTORY_THIN_THREADS=6\n"));
+        assert_eq!((get(&mine, "VICTORY_CARD_AWAKE"), get(&mine, "VICTORY_THIN_THREADS")), (Some("1"), Some("6")));
+        // Windows as it was; Safe keeps its threads.
+        assert_eq!(run(&hw, Os::Windows, false, preset()), preset());
+        let s = run(&hw, Os::Linux, true, preset());
+        assert_eq!((get(&s, "VICTORY_CARD_AWAKE"), get(&s, "VICTORY_THIN_THREADS")), (Some("0"), Some("4")));
+        // Nothing is added, and more threads are not taken away.
+        assert!(run(&hw, Os::Linux, false, Vec::new()).is_empty());
+        let mut more = preset();
+        apply(&mut more, vec![("VICTORY_THIN_THREADS".into(), Some("14".into()))]);
+        assert_eq!(get(&run(&hw, Os::Linux, false, more), "VICTORY_THIN_THREADS"), Some("14"));
+        let mut off = preset();
+        apply(&mut off, vec![("VICTORY_THIN".into(), Some("0".into()))]);
+        assert_eq!(get(&run(&hw, Os::Linux, false, off), "VICTORY_THIN_THREADS"), Some("4"));
+        for (threads, want) in [(8, "4"), (12, "4"), (16, "5"), (24, "7"), (64, "10")] {
+            hw.cpu.threads = threads;
+            assert_eq!(get(&run(&hw, Os::Linux, false, preset()), "VICTORY_THIN_THREADS"), Some(want), "{threads}");
+        }
+        // Only AMD was looked at.
+        hw.gpus[0].vendor = 0x10de;
+        assert_eq!(get(&run(&hw, Os::Linux, false, preset()), "VICTORY_CARD_AWAKE"), Some("1"));
     }
 
     #[test]

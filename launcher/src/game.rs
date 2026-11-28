@@ -262,6 +262,27 @@ impl Dirs {
         }
     }
 
+    pub fn launch_paths(&self, dump: Option<&Path>, fidelityfx: bool) -> Vec<(&'static str, OsString)> {
+        let mut vars = vec![("VICTORY_CACHE_DIR", launch_path(&self.cache)), ("VICTORY_DATA_DIR", launch_path(&self.data))];
+        if let Some(dump) = dump {
+            vars.push(("VICTORY_GAME_DIR", launch_path(dump)));
+        }
+        if fidelityfx {
+            // The Windows DLLs live beside the engine, or beside the staged exe under Wine.
+            let runtime = if cfg!(not(windows)) {
+                self.bin.clone()
+            } else if self.engine == Engine::Razda4a {
+                self.app.clone()
+            } else {
+                self.engine_dir()
+            };
+            let graphics = self.state.join(format!("graphics-{}.ini", self.engine.id()));
+            vars.push(("VICTORY_FIDELITYFX_DIR", launch_path(&runtime)));
+            vars.push(("VICTORY_GRAPHICS_SETTINGS", launch_path(&graphics)));
+        }
+        vars
+    }
+
     /// Linux: shipped vkd3d-proton (newer than Proton's; builds the title's
     /// pipelines Proton 11's copy crashes on), else Proton's.
     pub fn vkd3d(&self, proton: &Proton) -> PathBuf {
@@ -288,6 +309,8 @@ pub struct Config {
     pub dump: Option<PathBuf>,
     /// Settings chosen from the hardware at every start.
     pub auto: bool,
+    /// Hardware defaults when a fork's preset is set to Auto.
+    pub auto_fork_tuning: bool,
     pub tuning: Tuning,
     /// Run the warm-up steps that are due before each start.
     pub warm_before_play: bool,
@@ -302,6 +325,7 @@ pub struct Config {
     razda4a_failed: bool,
     pub close_when_started: bool,
     pub pc_prompts: bool,
+    pub custom_controls: bool,
     pub quick_shortcut: bool,
     /// Copy the saves aside before each play (repeats skipped, last 10 kept).
     pub backup_before_play: bool,
@@ -318,6 +342,7 @@ impl Default for Config {
         Self {
             dump: None,
             auto: true,
+            auto_fork_tuning: true,
             tuning: Tuning::default(),
             warm_before_play: true,
             full_warm: false,
@@ -329,6 +354,7 @@ impl Default for Config {
             razda4a_failed: false,
             close_when_started: false,
             pc_prompts: false,
+            custom_controls: true,
             quick_shortcut: true,
             backup_before_play: true,
             default_fork_started: false,
@@ -396,6 +422,7 @@ impl Config {
             match k {
                 "dump" if !v.is_empty() => self.dump = Some(v.into()),
                 "auto" => self.auto = b,
+                "auto_fork_tuning" => self.auto_fork_tuning = b,
                 "warm_before_play" => self.warm_before_play = b,
                 "full_warm" => self.full_warm = b,
                 "auto_update" => self.auto_update = b,
@@ -407,6 +434,7 @@ impl Config {
                 "razda4a_failed" => self.razda4a_failed = b,
                 "close_when_started" => self.close_when_started = b,
                 "pc_prompts" => self.pc_prompts = b,
+                "custom_controls" => self.custom_controls = b,
                 "quick_shortcut" => self.quick_shortcut = b,
                 "backup_before_play" => self.backup_before_play = b,
                 "default_fork_started" => self.default_fork_started = b,
@@ -491,7 +519,10 @@ impl Config {
             maybe(self.razda4a.framegen),
             b(self.default_fork_started),
         );
-        text.push_str(&format!("quick_shortcut={}\nbackup_before_play={}\n", b(self.quick_shortcut), b(self.backup_before_play)));
+        text.push_str(&format!(
+            "custom_controls={}\nquick_shortcut={}\nbackup_before_play={}\nauto_fork_tuning={}\n",
+            b(self.custom_controls), b(self.quick_shortcut), b(self.backup_before_play), b(self.auto_fork_tuning),
+        ));
         for (&id, choice) in &self.forks {
             let key = Engine::Fork(id).id();
             let output = choice.output.map(tune::size_text).unwrap_or_default();
@@ -507,6 +538,10 @@ pub fn wine_path(p: &Path) -> OsString {
     let mut s = OsString::from("Z:");
     s.push(p.as_os_str().to_string_lossy().replace('/', "\\"));
     s
+}
+
+pub fn launch_path(path: &Path) -> OsString {
+    if cfg!(windows) { path.as_os_str().to_owned() } else { wine_path(path) }
 }
 
 /// What a `victory.exe` command runs with.
@@ -643,10 +678,10 @@ impl Launch {
         if !exe.is_file() {
             return Err(format!("{} is missing. Select an installed engine on the Forks page.", exe.display()));
         }
-        let (mut c, game, cache, data) = if cfg!(windows) {
+        let mut c = if cfg!(windows) {
             let mut c = Command::new(&exe);
             c.current_dir(&d.data);
-            (c, self.dump.clone().into_os_string(), d.cache.clone().into_os_string(), d.data.clone().into_os_string())
+            c
         } else {
             let proton = self.proton.as_ref().ok_or("no Proton is chosen")?;
             self.stage_linux(proton)?;
@@ -687,19 +722,15 @@ impl Launch {
                 // share the folder: past the limit it drops warmed pipelines.
                 .env("MESA_SHADER_CACHE_MAX_SIZE", "4G")
                 .env("MALLOC_ARENA_MAX", "4");
-            (c, wine_path(&self.dump), wine_path(&d.cache), wine_path(&d.data))
+            c
         };
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().to_ascii_uppercase().starts_with("VICTORY_") {
                 c.env_remove(name);
             }
         }
-        c.env("VICTORY_GAME_DIR", game).env("VICTORY_CACHE_DIR", cache).env("VICTORY_DATA_DIR", data);
-        if d.engine == Engine::Razda4a || self.fork_features().is_some_and(|features| features.fidelityfx) {
-            // The AMD DLLs: staged beside the exe on Linux, in the launcher's folder on Windows.
-            let windows_dir = if d.engine == Engine::Razda4a { d.app.clone() } else { d.engine_dir() };
-            c.env("VICTORY_FIDELITYFX_DIR", if cfg!(windows) { windows_dir.into_os_string() } else { wine_path(&d.bin) });
-        }
+        let fidelityfx = d.engine == Engine::Razda4a || self.fork_features().is_some_and(|features| features.fidelityfx);
+        c.envs(d.launch_paths(Some(&self.dump), fidelityfx));
         for (name, value) in &self.settings {
             c.env(name, value);
         }
@@ -732,12 +763,15 @@ mod tests {
         let mut c = Config::default();
         c.dump = Some("/games/my dump".into());
         c.auto = false;
+        c.auto_fork_tuning = false;
         c.tuning.window_max = Some((1600, 900));
         c.tuning.bar_mb = 4096;
         c.tuning.ray_tracing = true;
         c.gamescope = true;
         c.makita_window_limit = WindowLimit::Display;
         c.pc_prompts = true;
+        c.custom_controls = false;
+        c.quick_shortcut = false;
         c.engine = Engine::Razda4a;
         c.makita_failed = true;
         c.razda4a = crate::engine::Choices {

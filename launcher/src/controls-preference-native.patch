@@ -1,0 +1,13 @@
+diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
+--- a/crates/victory-hle/src/modules/gameinput.rs
++++ b/crates/victory-hle/src/modules/gameinput.rs
+@@ -148,6 +148,9 @@
+ fn load_layout() -> Layout {
++    if std::env::var_os("VICTORY_CUSTOM_CONTROLS").is_some_and(|value| value == "0") {
++        return Layout::default();
++    }
+     let path = std::env::var_os("VICTORY_INPUT")
+         .map(std::path::PathBuf::from)
+         .or_else(|| {
+             std::env::var_os("VICTORY_DATA_DIR").map(|d| std::path::Path::new(&d).join("input.ini"))
+         });

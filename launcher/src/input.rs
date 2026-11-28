@@ -257,7 +257,7 @@ fn read_optional(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     // Resolve existing links so saving through a custom path keeps the link.
     let resolved = path.canonicalize();
     let path = match &resolved {

@@ -1,0 +1,360 @@
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 2e76988..e096615 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -4949,6 +4949,7 @@ impl State {
+         if !crate::framegen::ml_enabled() {
+             return;
+         }
++        let Some(epoch) = crate::framegen::input_epoch() else { return };
+         // The confirmed 1.0.2.1 velocity pass, identified by both shaders.
+         if !pipeline.stages.iter().any(|s| s.shader.hash == "4adcfeaa24ae6450")
+             || !pipeline.stages.iter().any(|s| s.shader.hash == "9ab96b7a002d6ac8")
+@@ -4959,7 +4960,7 @@ impl State {
+         let Some(handle) = table.checked_add(8 * 4) else { return };
+         let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else { return };
+         let Some(viewport) = self.viewports.first() else { return };
+-        crate::framegen::camera::record(list, address, size, [viewport.Width, viewport.Height]);
++        crate::framegen::camera::record(list, epoch, address, size, [viewport.Width, viewport.Height]);
+     }
+
+     pub(crate) fn draw(
+diff --git a/crates/victory-gpu/src/external.rs b/crates/victory-gpu/src/external.rs
+index e568424..519ad8a 100644
+--- a/crates/victory-gpu/src/external.rs
++++ b/crates/victory-gpu/src/external.rs
+@@ -47,14 +47,14 @@ impl Recording<'_> {
+     /// At a host upscale recorded here: its depth and motion textures
+     /// (title resources) and constants feed frame generation for the next
+     /// present, once this list has run. Nothing when it is off.
+-    pub fn frame_generation_inputs(&self, depth: This, motion: This, frame: FrameInputs) {
+-        if !crate::framegen::enabled() {
++    pub fn frame_generation_inputs(&self, depth: This, motion: This, frame: impl FnOnce() -> FrameInputs) {
++        let Some(epoch) = crate::framegen::input_epoch() else {
+             return;
+-        }
++        };
+         let (Some(depth), Some(motion)) = (crate::resource::host_copy(depth), crate::resource::host_copy(motion)) else {
+             return;
+         };
+-        crate::framegen::record(self.0, crate::framegen::Inputs { depth, motion, frame, pose: None });
++        crate::framegen::record(self.0, epoch, crate::framegen::Inputs { depth, motion, frame: frame(), pose: None });
+     }
+ }
+
+diff --git a/crates/victory-gpu/src/framegen.rs b/crates/victory-gpu/src/framegen.rs
+index a107340..3a3b19b 100644
+--- a/crates/victory-gpu/src/framegen.rs
++++ b/crates/victory-gpu/src/framegen.rs
+@@ -244,7 +244,24 @@ struct Providers {
+ static API: OnceLock<Api> = OnceLock::new();
+ static ACTIVE: AtomicBool = AtomicBool::new(false);
+ static PROXY_READY: AtomicBool = AtomicBool::new(false);
+-static REQUESTED: AtomicBool = AtomicBool::new(true);
++// The low bit is the menu preference. Every change invalidates previously
++// recorded work, including command lists that have yet to be submitted.
++static REQUESTED: AtomicU64 = AtomicU64::new(1);
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(crate) struct InputEpoch(u64);
++
++impl InputEpoch {
++    fn enabled(self) -> bool {
++        self.0 & 1 != 0
++    }
++}
++
++fn set_requested(request: &AtomicU64, enabled: bool) -> bool {
++    request.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
++        (InputEpoch(current).enabled() != enabled).then(|| current.wrapping_add(1))
++    }).is_ok()
++}
+
+ pub(crate) fn set_proxy_ready(ready: bool) {
+     if PROXY_READY.swap(ready, Ordering::Relaxed) != ready {
+@@ -257,15 +274,40 @@ pub(crate) fn proxy_ready() -> bool {
+ }
+
+ pub(crate) fn requested() -> bool {
+-    REQUESTED.load(Ordering::Relaxed)
++    InputEpoch(REQUESTED.load(Ordering::Acquire)).enabled()
++}
++
++pub(crate) fn input_epoch() -> Option<InputEpoch> {
++    let epoch = InputEpoch(REQUESTED.load(Ordering::Acquire));
++    (epoch.enabled() && proxy_ready()).then_some(epoch)
+ }
+
+ pub(crate) fn request(enabled: bool) {
+-    if REQUESTED.swap(enabled, Ordering::Relaxed) != enabled {
++    if set_requested(&REQUESTED, enabled) {
++        let mut submitted = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
++        if submitted.as_ref().is_some_and(|(epoch, _)| input_epoch() != Some(*epoch)) {
++            *submitted = None;
++        }
+         tracing::info!(enabled, "FidelityFX frame generation preference changed");
+     }
+ }
+
++#[cfg(test)]
++#[test]
++fn changing_the_preference_invalidates_older_recordings() {
++    let request = AtomicU64::new(1);
++    let first = InputEpoch(request.load(Ordering::Acquire));
++    assert!(first.enabled());
++    assert!(!set_requested(&request, true));
++    assert_eq!(InputEpoch(request.load(Ordering::Acquire)), first);
++    assert!(set_requested(&request, false));
++    assert!(!InputEpoch(request.load(Ordering::Acquire)).enabled());
++    assert!(set_requested(&request, true));
++    let resumed = InputEpoch(request.load(Ordering::Acquire));
++    assert!(resumed.enabled());
++    assert_ne!(resumed, first);
++}
++
+ /// Whether frame generation is actively doubling frames on the presenter right now.
+ pub(crate) fn active() -> bool {
+     ACTIVE.load(Ordering::Relaxed)
+@@ -387,22 +429,32 @@ unsafe impl Send for Inputs {}
+ // SAFETY: as above.
+ unsafe impl Sync for Inputs {}
+
+-static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
++static SUBMITTED: Mutex<Option<(InputEpoch, Inputs)>> = Mutex::new(None);
+
+ /// At an upscale recorded into `list`: its inputs feed the next present
+ /// once the list is submitted (the present runs after it on the queue).
+-pub(crate) fn record(list: &HostList, inputs: Inputs) {
++pub(crate) fn record(list: &HostList, epoch: InputEpoch, inputs: Inputs) {
+     list.defer_host(move || {
++        if input_epoch() != Some(epoch) {
++            return;
++        }
+         let mut submitted = inputs.clone();
+         if ml_enabled() {
+-            submitted.pose = camera::take_matching(submitted.frame.render, submitted.frame.jitter);
++            submitted.pose = camera::take_matching(epoch, submitted.frame.render, submitted.frame.jitter);
++        }
++        let mut pending = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
++        if input_epoch() == Some(epoch) {
++            *pending = Some((epoch, submitted));
+         }
+-        *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(submitted);
+     });
+ }
+
+-fn take_inputs() -> Option<Inputs> {
+-    SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).take()
++fn take_inputs(epoch: InputEpoch) -> Option<Inputs> {
++    let mut pending = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
++    if input_epoch() != Some(epoch) {
++        return None;
++    }
++    pending.take().filter(|(recorded, _)| *recorded == epoch).map(|(_, inputs)| inputs)
+ }
+
+ struct Context {
+@@ -497,6 +549,7 @@ pub(crate) struct Presentation {
+     next_id: u64,
+     continuous: u64,
+     last_frame: u64,
++    last_epoch: Option<InputEpoch>,
+     base_presents: u32,
+     logged: bool,
+     last_logged_gen: u64,
+@@ -585,6 +638,7 @@ impl Presentation {
+                 next_id: 0,
+                 continuous: 0,
+                 last_frame: 0,
++                last_epoch: None,
+                 base_presents: 0,
+                 logged: false,
+                 last_logged_gen: 0,
+@@ -601,7 +655,7 @@ impl Presentation {
+     /// Copies the HUD-less base scene `source` (clean of two-plane UI overlay
+     /// and F3 HUD) into a dedicated ring texture in `NON_PIXEL_SHADER_RESOURCE`
+     /// state so FSR 3.1.6 can extract UI cleanly without warping subtitles/HUD.
+-    pub(crate) fn capture_hudless(
++    fn capture_hudless(
+         &mut self,
+         device: &ID3D12Device,
+         copy: &HostList,
+@@ -721,11 +775,6 @@ impl Presentation {
+         ACTIVE.store(false, Ordering::Relaxed);
+     }
+
+-    pub(crate) fn pause(&mut self, chain: &IDXGISwapChain3) {
+-        let _ = take_inputs();
+-        self.disable(chain);
+-    }
+-
+     fn config(&self, chain: &IDXGISwapChain3, armed: bool, display: [u32; 2], hudless: Resource) -> Configure {
+         let generator = self.generator.as_deref().filter(|_| armed);
+         Configure {
+@@ -756,12 +805,16 @@ impl Presentation {
+         list: &HostList,
+         display: [u32; 2],
+         frame: u64,
+-        hudless: Option<&ID3D12Resource>,
++        hudless_source: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+     ) -> bool {
++        let Some(epoch) = input_epoch() else {
++            self.disable(chain);
++            return false;
++        };
+         if ml_enabled() {
+-            camera::clear();
++            camera::clear(epoch);
+         }
+-        let Some(input) = take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
++        let Some(input) = take_inputs(epoch).filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
+             self.disable(chain);
+             return false;
+         };
+@@ -786,10 +839,16 @@ impl Presentation {
+         if self.key != Some(key) {
+             self.renew(chain, device, key);
+         }
++        if self.generator.is_none() || input_epoch() != Some(epoch) {
++            self.disable(chain);
++            return false;
++        }
++        let (source, state) = hudless_source;
++        let hudless = self.capture_hudless(device, list, source, state, display);
+         let Some(g) = &self.generator else { return false };
+         let empty = Resource { resource: null_mut(), description: [0; 8], state: 0 };
+         let mut hudless_active = false;
+-        let hudless_res = match hudless.filter(|_| !self.hudless_disabled) {
++        let hudless_res = match hudless.as_ref() {
+             Some(tex) => {
+                 hudless_active = true;
+                 Resource {
+@@ -813,7 +872,7 @@ impl Presentation {
+             self.disable(chain);
+             return false;
+         }
+-        let reset = input.frame.reset || !self.armed || self.last_frame + 1 != frame;
++        let reset = input.frame.reset || !self.armed || self.last_epoch != Some(epoch) || self.last_frame + 1 != frame;
+         let mut barriers = Vec::new();
+         let depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
+         let motion = read(list, &input.motion, input.frame.motion_desc, &mut barriers);
+@@ -849,6 +908,7 @@ impl Presentation {
+             return false;
+         }
+         self.last_frame = frame;
++        self.last_epoch = Some(epoch);
+         self.next_id += 1;
+         self.continuous += u64::from(!reset);
+         ACTIVE.store(true, Ordering::Relaxed);
+diff --git a/crates/victory-gpu/src/framegen/camera.rs b/crates/victory-gpu/src/framegen/camera.rs
+index d07c0e8..c1ec68f 100644
+--- a/crates/victory-gpu/src/framegen/camera.rs
++++ b/crates/victory-gpu/src/framegen/camera.rs
+@@ -4,6 +4,7 @@
+
+ use std::sync::Mutex;
+
++use super::{InputEpoch, input_epoch};
+ use crate::host::HostList;
+
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -33,7 +34,7 @@ struct Sample {
+
+ const BUFFER_SIZE: u32 = 480;
+ const MAX_CANDIDATES: usize = 16;
+-static CANDIDATES: Mutex<Vec<Sample>> = Mutex::new(Vec::new());
++static CANDIDATES: Mutex<(Option<InputEpoch>, Vec<Sample>)> = Mutex::new((None, Vec::new()));
+
+ pub(crate) const WARNING_AFTER_UPSCALES: u8 = 60;
+
+@@ -116,7 +117,7 @@ impl Sample {
+     }
+ }
+
+-pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2]) {
++pub(crate) fn record(list: &HostList, epoch: InputEpoch, address: u64, size: u32, viewport: [f32; 2]) {
+     if size != BUFFER_SIZE {
+         return;
+     }
+@@ -129,6 +130,14 @@ pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2
+     let Some(sample) = Sample::decode(&words, viewport) else { return };
+     list.defer_host(move || {
+         let mut candidates = CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
++        if input_epoch() != Some(epoch) {
++            return;
++        }
++        let (recorded, candidates) = &mut *candidates;
++        if *recorded != Some(epoch) {
++            candidates.clear();
++            *recorded = Some(epoch);
++        }
+         // Keep one extra entry to mark overflow. Overflow and ambiguity
+         // both leave the current upscale without a usable camera.
+         if candidates.len() <= MAX_CANDIDATES && !candidates.contains(&sample) {
+@@ -137,9 +146,13 @@ pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2
+     });
+ }
+
+-pub(crate) fn take_matching(render: [u32; 2], jitter: [f32; 2]) -> Option<Pose> {
++pub(crate) fn take_matching(epoch: InputEpoch, render: [u32; 2], jitter: [f32; 2]) -> Option<Pose> {
+     let mut candidates = CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
+-    let result = unique_match(&candidates, render, jitter);
++    let (recorded, candidates) = &mut *candidates;
++    if *recorded != Some(epoch) || input_epoch() != Some(epoch) {
++        return None;
++    }
++    let result = unique_match(candidates, render, jitter);
+     if result.is_none() && !candidates.is_empty() {
+         let observed = candidates.first().map(|s| (s.viewport, s.projection_offset));
+         tracing::debug!(?render, ?jitter, ?observed, candidates = candidates.len(), "no unique camera for the host upscale");
+@@ -148,8 +161,11 @@ pub(crate) fn take_matching(render: [u32; 2], jitter: [f32; 2]) -> Option<Pose>
+     result
+ }
+
+-pub(crate) fn clear() {
+-    CANDIDATES.lock().unwrap_or_else(|e| e.into_inner()).clear();
++pub(crate) fn clear(epoch: InputEpoch) {
++    let mut candidates = CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
++    if candidates.0 == Some(epoch) {
++        candidates.1.clear();
++    }
+ }
+
+ fn unique_match(candidates: &[Sample], render: [u32; 2], jitter: [f32; 2]) -> Option<Pose> {
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 553b24f..138ed84 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -12249,14 +12249,7 @@ impl Host {
+             // Frame generation reads the last submitted upscale's depth, motion,
+             // and HUD-less base scene in this list, before Present inserts frames.
+             let generated = match &mut p.framegen {
+-                Some(fg) if crate::framegen::requested() => {
+-                    let hudless = fg.capture_hudless(&self.device, copy, texture, state, [width, height]);
+-                    fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame, hudless.as_ref())
+-                }
+-                Some(fg) => {
+-                    fg.pause(&p.swap_chain);
+-                    false
+-                }
++                Some(fg) => fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame, (texture, state)),
+                 None => false,
+             };
+             let gpu_slot = crate::phase2_prof::gpu_stamp_present(&self.device, &self.queue, list);
+diff --git a/crates/victory-hle/src/modules/fidelityfx.rs b/crates/victory-hle/src/modules/fidelityfx.rs
+index 6d8d0f3..4c14517 100644
+--- a/crates/victory-hle/src/modules/fidelityfx.rs
++++ b/crates/victory-hle/src/modules/fidelityfx.rs
+@@ -757,11 +757,10 @@ fn record_dispatch(
+         victory_gpu::external::output_written(output);
+         #[cfg(windows)]
+         {
+-            let frame = frame_inputs(&title, ctx.creation.description.flags);
+             list.frame_generation_inputs(
+                 title.resources[1].resource.cast::<Object>().cast_const(),
+                 title.resources[2].resource.cast::<Object>().cast_const(),
+-                frame,
++                || frame_inputs(&title, ctx.creation.description.flags),
+             );
+         }
+         ctx.first_dispatch.call_once(|| {

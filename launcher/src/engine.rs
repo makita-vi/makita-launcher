@@ -498,16 +498,13 @@ impl Choices {
     }
 }
 
-/// Auto uses Safe Mode for cards under 14 GiB and Balanced otherwise.
-pub fn pick<'a>(presets: &'a [Preset], chosen: &str, vram: u64) -> Option<&'a Preset> {
+/// Auto prefers a conservative preset when hardware or the last run calls for it.
+pub fn pick<'a>(presets: &'a [Preset], chosen: &str, prefer_safe: bool) -> Option<&'a Preset> {
     if let Some(p) = presets.iter().find(|p| !chosen.is_empty() && p.file == chosen) {
         return Some(p);
     }
-    let small = vram > 0 && vram < 14 * crate::hw::GB;
-    if small {
-        if let Some(p) = presets.iter().find(|p| p.is_safe()) {
-            return Some(p);
-        }
+    if prefer_safe && let Some(p) = presets.iter().find(|p| p.is_safe()) {
+        return Some(p);
     }
     presets.iter().find(|p| p.file == "balanced" || p.file == MAIN_BAT).or_else(|| presets.first())
 }
@@ -523,8 +520,11 @@ pub fn apply_platform_settings(engine: Engine, os: crate::tune::Os, settings: &m
 /// The `VICTORY_*` settings of a RAZDA4A start: the preset and the FSR and
 /// frame generation switches over it, nothing of Makita's own tuning
 /// (`settings-razda4a.ini` goes over these).
-pub fn settings(p: &Preset, c: &Choices) -> Vec<(String, String)> {
+pub fn settings(p: &Preset, c: &Choices, auto: Option<tune::ForkTuning>) -> Vec<(String, String)> {
     let mut s = p.settings.clone();
+    if let Some(auto) = auto {
+        auto.apply(&mut s, true, true, p.is_safe());
+    }
     c.window_limit.apply(&mut s);
     let mut set = |name: &str, value: Option<String>| {
         tune::apply(&mut s, vec![(name.to_owned(), value)]);
@@ -632,10 +632,10 @@ mod tests {
     fn only_the_preset_and_its_switches() {
         let p = parse_bat("x.bat", BAT);
         let get = |s: &[(String, String)], n: &str| s.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
-        let same = settings(&p, &Choices::default());
+        let same = settings(&p, &Choices::default(), None);
         assert_eq!(same, p.settings);
         let c = Choices { fsr: Some(true), framegen: Some(true), ..Default::default() };
-        let s = settings(&p, &c);
+        let s = settings(&p, &c, None);
         assert_eq!(get(&s, "VICTORY_FSR_PC").as_deref(), Some("1"));
         assert_eq!(get(&s, "VICTORY_FIDELITYFX_FRAMEGEN").as_deref(), Some("1"));
         assert_eq!(s.len(), p.settings.len());
@@ -654,19 +654,19 @@ mod tests {
         let get = |s: &[(String, String)], name: &str| {
             s.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())
         };
-        let mut launch = settings(&p, &choices);
+        let mut launch = settings(&p, &choices, None);
         assert_eq!(get(&launch, "VICTORY_WINDOW_MAX").as_deref(), Some("1600x900"));
         assert_eq!(get(&launch, "VICTORY_FSR_4K").as_deref(), Some("performance"));
         assert_eq!(razda_console(p.console.clone(), &mut launch).as_deref(), Some("series-x"));
         assert_eq!(get(&launch, "VICTORY_OUTPUT"), None);
 
-        let mut launch = settings(&p, &choices);
+        let mut launch = settings(&p, &choices, None);
         tune::apply(&mut launch, tune::user_settings("VICTORY_FSR_4K=0\n"));
         assert_eq!(razda_console(p.console.clone(), &mut launch).as_deref(), Some("series-s"));
         assert_eq!(get(&launch, "VICTORY_OUTPUT").as_deref(), Some("1280x720"));
 
         choices.fsr = Some(false);
-        let mut launch = settings(&p, &choices);
+        let mut launch = settings(&p, &choices, None);
         assert_eq!(razda_console(p.console.clone(), &mut launch).as_deref(), Some("series-s"));
         assert_eq!(get(&launch, "VICTORY_FSR_PC").as_deref(), Some("0"));
         assert_eq!(get(&launch, "VICTORY_FIDELITYFX_FRAMEGEN").as_deref(), Some("0"));
@@ -675,16 +675,14 @@ mod tests {
     }
 
     #[test]
-    fn auto_uses_vram_and_respects_explicit_presets() {
+    fn auto_can_pick_safe_and_respects_explicit_presets() {
         let mk = |f: &str| Preset { file: f.into(), title: f.into(), text: String::new(), settings: vec![("VICTORY_A".into(), "1".into())], console: None };
         let all = [mk(MAIN_BAT), mk("2_Max.bat"), mk("4_Safe_Mode.bat")];
-        let gb = crate::hw::GB;
-        assert_eq!(pick(&all, "", 16 * gb).unwrap().file, MAIN_BAT);
-        assert_eq!(pick(&all, "", 8 * gb).unwrap().file, "4_Safe_Mode.bat");
-        assert_eq!(pick(&all, "2_Max.bat", 8 * gb).unwrap().file, "2_Max.bat");
-        assert_eq!(pick(&all, "4_Safe_Mode.bat", 24 * gb).unwrap().file, "4_Safe_Mode.bat");
-        assert_eq!(pick(&all, "", 24 * gb).unwrap().file, MAIN_BAT);
-        assert_eq!(pick(&all, "gone.bat", 0).unwrap().file, MAIN_BAT);
+        assert_eq!(pick(&all, "", false).unwrap().file, MAIN_BAT);
+        assert_eq!(pick(&all, "", true).unwrap().file, "4_Safe_Mode.bat");
+        assert_eq!(pick(&all, "2_Max.bat", true).unwrap().file, "2_Max.bat");
+        assert_eq!(pick(&all, "4_Safe_Mode.bat", false).unwrap().file, "4_Safe_Mode.bat");
+        assert_eq!(pick(&all, "gone.bat", false).unwrap().file, MAIN_BAT);
     }
 
     /// The fork's scripts in the tree being shipped (`RAZDA4A_BATS=<dir>`,
@@ -709,10 +707,10 @@ mod tests {
         }
         let safe = all.iter().find(|p| p.is_safe()).expect("a safe preset");
         assert_eq!(safe.get("VICTORY_VSYNC"), Some("1"));
-        let balanced = pick(&all, "", 24 * crate::hw::GB).unwrap();
+        let balanced = pick(&all, "", false).unwrap();
         assert_eq!(balanced.get("VICTORY_SUBMIT_FRAMES"), Some("2"));
         assert_eq!(balanced.get("VICTORY_ALLOW_TEARING"), Some("1"));
-        assert_eq!(pick(&all, "", 8 * crate::hw::GB), Some(safe));
+        assert_eq!(pick(&all, "", true), Some(safe));
         // Profile blocks apply only to their own profile.
         assert!(all[0].get("VICTORY_PORT_CBV").is_none(), "{} has PORT_CBV", all[0].file);
     }
@@ -721,7 +719,7 @@ mod tests {
     fn only_linux_razda_disables_file_backing_after_user_overrides() {
         use crate::tune::{self, Os};
         let preset = parse_bat("4_Safe_Mode.bat", "set \"VICTORY_FILE_PHYSICAL=auto\"\nset \"VICTORY_SUBMIT_FRAMES=1\"");
-        let mut settings = settings(&preset, &Choices::default());
+        let mut settings = settings(&preset, &Choices::default(), None);
         tune::apply(&mut settings, tune::user_settings("victory_file_physical=1\n"));
         for (engine, os, file_physical) in [(Engine::Makita, Os::Linux, "1"), (Engine::Razda4a, Os::Windows, "1"), (Engine::Razda4a, Os::Linux, "0")] {
             let mut effective = settings.clone();

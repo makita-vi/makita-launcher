@@ -1,0 +1,384 @@
+diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
+--- a/crates/victory-hle/src/modules/gameinput.rs
++++ b/crates/victory-hle/src/modules/gameinput.rs
+@@ -15,11 +15,12 @@
+ use std::ops::Deref;
+ use std::ptr::NonNull;
+ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
++use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+ use std::thread::ThreadId;
+ use std::time::{Duration, Instant};
+
+ mod layout;
++mod menu;
+ #[cfg(windows)]
+ pub(crate) mod window;
+
+@@ -141,37 +142,6 @@
+     buttons: Vec<u8>,
+ }
+
+-/// The keyboard and mouse layout: `VICTORY_INPUT`, else `input.ini` in the
+-/// data folder, written with the defaults when it is missing.
+-static LAYOUT: LazyLock<Layout> = LazyLock::new(load_layout);
+-
+-fn load_layout() -> Layout {
+-    let path = std::env::var_os("VICTORY_INPUT")
+-        .map(std::path::PathBuf::from)
+-        .or_else(|| {
+-            std::env::var_os("VICTORY_DATA_DIR").map(|d| std::path::Path::new(&d).join("input.ini"))
+-        });
+-    let Some(path) = path else {
+-        return Layout::default();
+-    };
+-    let text = match std::fs::read_to_string(&path) {
+-        Ok(text) => text,
+-        Err(_) => {
+-            match std::fs::write(&path, layout::DEFAULT) {
+-                Ok(()) => tracing::info!(path = %path.display(), "wrote the default keyboard and mouse layout"),
+-                Err(e) => tracing::warn!(path = %path.display(), %e, "could not write the default input layout"),
+-            }
+-            return Layout::default();
+-        }
+-    };
+-    let (layout, notes) = Layout::parse(&text);
+-    for note in &notes {
+-        tracing::warn!(path = %path.display(), "input layout {note}");
+-    }
+-    tracing::info!(path = %path.display(), "keyboard and mouse layout");
+-    layout
+-}
+-
+ /// The keyboard and mouse's side of the poll.
+ #[derive(Default)]
+ struct KeyboardMouse {
+@@ -182,9 +152,30 @@
+     /// Codes held at the last poll.
+     held: Vec<Code>,
+     last_poll: u64,
++    /// Keys and buttons held while the quick settings menu was open: the
++    /// game sees them only once they were let go.
++    blocked: Vec<Code>,
+ }
+
+ impl KeyboardMouse {
++    /// What of the keyboard and mouse is the game's: nothing while the quick
++    /// settings menu is open (`menu`), then not what was held in it until it
++    /// is let go.
++    fn games(&mut self, mut keys: Vec<KeyState>, mut mouse: Mouse, menu: bool) -> (Vec<KeyState>, Mouse) {
++        let held = keys.iter().map(|k| Code::from(k.virtual_key)).chain(mouse.buttons.iter().map(|&b| Code::from(b)));
++        if menu {
++            self.blocked = held.collect();
++            return (Vec::new(), Mouse::default());
++        }
++        if !self.blocked.is_empty() {
++            let held: Vec<Code> = held.collect();
++            self.blocked.retain(|c| held.contains(c));
++            keys.retain(|k| !self.blocked.contains(&Code::from(k.virtual_key)));
++            mouse.buttons.retain(|&b| !self.blocked.contains(&Code::from(b)));
++        }
++        (keys, mouse)
++    }
++
+     /// The stand-in pad, and whether the keyboard or mouse was just used.
+     fn pad(&mut self, layout: &Layout, keys: &[KeyState], mouse: &Mouse, now: u64) -> (PadState, bool) {
+         let mut held: Vec<Code> = keys.iter().map(|k| Code::from(k.virtual_key)).collect();
+@@ -427,7 +418,8 @@
+     source: Mutex<Box<dyn Source>>,
+     /// The title sees one pad ([`one_pad`]).
+     one_pad: bool,
+-    layout: &'static Layout,
++    /// The keyboard and mouse layout in use (it changes while the game runs).
++    layout: fn() -> Arc<Layout>,
+     state: Mutex<State>,
+     /// A device callback returned.
+     returned: Condvar,
+@@ -451,7 +443,7 @@
+ }
+
+ impl Hub {
+-    fn new(source: Box<dyn Source>, one_pad: bool, layout: &'static Layout) -> &'static Hub {
++    fn new(source: Box<dyn Source>, one_pad: bool, layout: fn() -> Arc<Layout>) -> &'static Hub {
+         let hub = Box::into_raw(Box::new(Hub {
+             object: Object {
+                 vtable: &INPUT,
+@@ -482,7 +474,8 @@
+
+     /// A hub over the host's input, polled from now on.
+     fn start(source: Box<dyn Source>) -> &'static Hub {
+-        let hub = Hub::new(source, one_pad(), &LAYOUT);
++        menu::register();
++        let hub = Hub::new(source, one_pad(), menu::layout);
+         hub.poll();
+         std::thread::spawn(move || {
+             loop {
+@@ -505,7 +498,9 @@
+             (pads, source.other_pads(), source.keys(), source.mouse())
+         };
+         let host = Host { pads, others, keys, mouse };
+-        let events = self.state().poll(&self.devices, self.one_pad, self.layout, host);
++        let layout = (self.layout)();
++        let menu = victory_gpu::quick::is_open();
++        let events = self.state().poll(&self.devices, self.one_pad, &layout, host, menu);
+         self.deliver(events);
+     }
+
+@@ -559,8 +554,15 @@
+         one_pad: bool,
+         layout: &Layout,
+         host: Host,
++        menu: bool,
+     ) -> Vec<Event> {
+-        let Host { pads, others, keys, mouse } = host;
++        let Host { mut pads, mut others, keys, mouse } = host;
++        if menu {
++            for pad in pads.iter_mut().flatten().chain(&mut others) {
++                *pad = PadState::default();
++            }
++        }
++        let (keys, mouse) = self.keyboard_mouse.games(keys, mouse, menu);
+         let now = now();
+         let mut events = std::mem::take(&mut self.pending);
+         let (stand_in, used) = self.keyboard_mouse.pad(layout, &keys, &mouse, now);
+@@ -1457,10 +1459,29 @@
+
+     fn fake_with(one_pad: bool) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
+         let host = Arc::new(Mutex::new(FakeHost::default()));
+-        static DEFAULT: LazyLock<Layout> = LazyLock::new(Layout::default);
+-        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad, &DEFAULT);
++        fn default_layout() -> Arc<Layout> {
++            static DEFAULT: LazyLock<Arc<Layout>> = LazyLock::new(|| Arc::new(Layout::default()));
++            Arc::clone(&DEFAULT)
++        }
++        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad, default_layout);
+         hub.poll();
+         (hub, host)
++    }
++
++    #[test]
++    fn keys_held_in_the_quick_menu_reach_the_game_only_once_let_go() {
++        let mut km = KeyboardMouse::default();
++        let (r, w) = (key(0x52), key(0x57));
++        let clicked = Mouse { dx: 5, buttons: vec![1], ..Default::default() };
++        let (keys, mouse) = km.games(vec![r.clone()], clicked.clone(), true);
++        assert!(keys.is_empty() && mouse == Mouse::default());
++        // Closed: R and the button still held stay away, a new key goes through.
++        let (keys, mouse) = km.games(vec![r.clone(), w.clone()], clicked, false);
++        assert_eq!(keys, vec![w]);
++        assert!(mouse.buttons.is_empty() && mouse.dx == 5);
++        // Let go and pressed again, R is the game's.
++        km.games(Vec::new(), Mouse::default(), false);
++        assert_eq!(km.games(vec![r.clone()], Mouse::default(), false).0, vec![r]);
+     }
+
+     fn key(virtual_key: u8) -> KeyState {
+diff --git a/crates/victory-hle/src/modules/gameinput/layout.rs b/crates/victory-hle/src/modules/gameinput/layout.rs
+--- a/crates/victory-hle/src/modules/gameinput/layout.rs
++++ b/crates/victory-hle/src/modules/gameinput/layout.rs
+@@ -676,6 +676,75 @@
+     }
+ }
+
++/// The layout file's name for `target`.
++pub(super) fn target_name(target: Target) -> &'static str {
++    TARGETS.iter().find(|(_, t)| *t == target).map_or("?", |(n, _)| n)
++}
++
++/// The keys of `target`'s own line in `list`, if it has one.
++pub(super) fn line(list: &[(Target, Vec<Code>)], target: Target) -> Option<&[Code]> {
++    list.iter().find(|(t, _)| *t == target).map(|(_, c)| c.as_slice())
++}
++
++/// `text` (a layout file) with `key`'s line in `[section]` set to `value`,
++/// or removed for `None`. A comment after the line stays where it was;
++/// a line not there yet goes after the section's last one, a section not
++/// there at the end.
++pub(super) fn set_line(text: &str, section: &str, key: &str, value: Option<&str>) -> String {
++    let lines: Vec<&str> = text.lines().collect();
++    let mut current = String::new();
++    // The section's header line and its last setting line.
++    let mut header = None;
++    let mut last = None;
++    let mut found = None;
++    for (i, line) in lines.iter().enumerate() {
++        let body = line.split('#').next().unwrap_or("").trim();
++        if let Some(name) = body.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
++            current = name.trim().to_ascii_lowercase();
++            if current == section {
++                header = Some(i);
++                last = Some(i);
++            }
++            continue;
++        }
++        if current != section || body.is_empty() {
++            continue;
++        }
++        last = Some(i);
++        if body.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key)) {
++            found = Some(i);
++        }
++    }
++    let mut out: Vec<String> = lines.iter().map(|l| (*l).to_owned()).collect();
++    let made = value.map(|v| format!("{key} = {v}"));
++    match (found, made) {
++        (Some(i), Some(made)) => {
++            let comment = lines[i].find('#').map(|at| (at, &lines[i][at..]));
++            out[i] = match comment {
++                Some((at, comment)) => format!("{made:<width$}{comment}", width = at.max(made.len() + 1)),
++                None => made,
++            };
++        }
++        (Some(i), None) => {
++            out.remove(i);
++        }
++        (None, Some(made)) => match (header, last) {
++            (Some(_), Some(last)) => out.insert(last + 1, made),
++            _ => {
++                if out.last().is_some_and(|l| !l.trim().is_empty()) {
++                    out.push(String::new());
++                }
++                out.push(format!("[{section}]"));
++                out.push(made);
++            }
++        },
++        (None, None) => {}
++    }
++    let mut text = out.join("\n");
++    text.push('\n');
++    text
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -723,6 +792,26 @@
+         assert_eq!(layout.pad(&[0xA2], (0.0, 0.0), false).buttons, LEFT_STICK);
+         // The vehicle lines still win.
+         assert_eq!(layout.pad(&[space], (0.0, 0.0), true).buttons, A);
++    }
++
++    #[test]
++    fn lines_are_set_in_their_section_and_comments_stay() {
++        let text = "[foot]\nA = Space, Enter      # jump\nB = LCtrl\n\n[vehicle]\nRT = W\n";
++        let set = set_line(text, "foot", "A", Some("Q"));
++        // The comment keeps its column (22).
++        assert!(set.starts_with(&format!("[foot]\n{:<22}# jump\nB = LCtrl\n", "A = Q")), "{set}");
++        let added = set_line(text, "vehicle", "LT", Some("S"));
++        assert!(added.ends_with("[vehicle]\nRT = W\nLT = S\n"), "{added}");
++        let removed = set_line(text, "vehicle", "RT", None);
++        assert!(removed.ends_with("[vehicle]\n"), "{removed}");
++        let new_section = set_line(text, "classic", "X", Some("Space"));
++        assert!(new_section.ends_with("RT = W\n\n[classic]\nX = Space\n"), "{new_section}");
++        // The default file stays valid through an edit.
++        let edited = set_line(DEFAULT, "mouse", "sensitivity", Some("1.5"));
++        let (layout, notes) = Layout::parse(&edited);
++        assert!(notes.is_empty(), "{notes:?}");
++        assert_eq!(layout.mouse.sensitivity, 1.5);
++        assert_eq!(target_name(Target::Stick(false, 0)), "LeftUp");
+     }
+
+     #[test]
+diff --git a/crates/victory-hle/src/modules/gameinput/window.rs b/crates/victory-hle/src/modules/gameinput/window.rs
+--- a/crates/victory-hle/src/modules/gameinput/window.rs
++++ b/crates/victory-hle/src/modules/gameinput/window.rs
+@@ -44,8 +44,8 @@
+ static TARGET: AtomicUsize = AtomicUsize::new(0);
+ static RAW_MOUSE_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+-fn layout() -> &'static Layout {
+-    &super::LAYOUT
++fn layout() -> std::sync::Arc<Layout> {
++    super::menu::layout()
+ }
+
+ /// Mouse counts and wheel notches since the last call, and whether the mouse
+@@ -73,6 +73,15 @@
+
+ /// Called first for every message of a title window; `Some` answers it.
+ pub(crate) fn message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
++    let was_open = victory_gpu::quick::is_open();
++    if victory_gpu::quick::message(message, wparam, lparam) {
++        if was_open && !victory_gpu::quick::is_open() && FOCUSED.load(Ordering::Relaxed) {
++            // A change to the capture setting takes effect as the menu closes.
++            release();
++            focus(hwnd);
++        }
++        return Some(0);
++    }
+     match message {
+         wm::WM_ACTIVATE => {
+             if wparam & 0xFFFF != wm::WA_INACTIVE as usize {
+@@ -213,7 +222,72 @@
+     }
+ }
+
++/// On Windows the shell takes Win+R (its Run box) before a window sees it:
++/// a low-level keyboard hook on the title's window thread takes it first
++/// while our window is in front, for the quick settings menu. Wine has no
++/// such shell; there the key reaches the window ([`victory_gpu::quick::message`]).
++fn hook_win_r() {
++    use std::sync::Once;
++    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
++    static ONCE: Once = Once::new();
++    ONCE.call_once(|| {
++        if crate::modules::xmem::on_wine() || !victory_gpu::quick::shortcut_enabled() {
++            return;
++        }
++        // SAFETY: a hook procedure of this module, on a thread that pumps
++        // messages (the title's window thread).
++        let hook = unsafe { wm::SetWindowsHookExW(wm::WH_KEYBOARD_LL, Some(win_r), GetModuleHandleW(std::ptr::null()), 0) };
++        if hook.is_null() {
++            tracing::warn!("no keyboard hook: Win+R opens Windows' Run box, F6 opens the quick settings");
++        }
++    });
++}
++
++unsafe extern "system" fn win_r(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
++    static R_HELD: AtomicBool = AtomicBool::new(false);
++    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
++        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
++    };
++    if code == wm::HC_ACTION as i32 {
++        // SAFETY: the system's description of the key, for this call.
++        let key = unsafe { &*(lparam as *const wm::KBDLLHOOKSTRUCT) };
++        if key.vkCode == 0x52 && matches!(wparam as u32, wm::WM_KEYUP | wm::WM_SYSKEYUP) {
++            R_HELD.store(false, Ordering::Relaxed);
++        }
++        // SAFETY: plain queries.
++        let win = unsafe { GetAsyncKeyState(0x5B) < 0 || GetAsyncKeyState(0x5C) < 0 };
++        if key.flags & wm::LLKHF_INJECTED == 0
++            && key.vkCode == 0x52
++            && win
++            && FOCUSED.load(Ordering::Relaxed)
++            && matches!(wparam as u32, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN)
++        {
++            if R_HELD.swap(true, Ordering::Relaxed) {
++                return 1;
++            }
++            let was_open = victory_gpu::quick::is_open();
++            victory_gpu::quick::toggle();
++            if was_open {
++                release();
++                focus(TARGET.load(Ordering::Relaxed) as HWND);
++            }
++            // A key between Win's press and release keeps the Start menu shut.
++            let input = |flags| INPUT {
++                r#type: INPUT_KEYBOARD,
++                Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: 0xFF, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
++            };
++            let inputs = [input(0), input(KEYEVENTF_KEYUP)];
++            // SAFETY: two complete inputs.
++            unsafe { SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32) };
++            return 1;
++        }
++    }
++    // SAFETY: the hook's own arguments, passed on.
++    unsafe { wm::CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
++}
++
+ fn register(hwnd: HWND) {
++    hook_win_r();
+     let device = |usage: u16, flags: u32| RAWINPUTDEVICE {
+         usUsagePage: 1,
+         usUsage: usage,

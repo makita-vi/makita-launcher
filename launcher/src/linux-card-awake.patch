@@ -1,0 +1,79 @@
+diff --git i/crates/victory-gpu/src/host/awake.rs w/crates/victory-gpu/src/host/awake.rs
+index 14f6ea5..cd25ff6 100644
+--- i/crates/victory-gpu/src/host/awake.rs
++++ w/crates/victory-gpu/src/host/awake.rs
+@@ -12,4 +12,9 @@
+ //! a quarter of a second (a title that stands still; not a menu, which goes on
+ //! drawing: the system's counter shows the compute queue at 100 % there too).
++//!
++//! Not under Wine on an AMD card, unless `VICTORY_CARD_AWAKE=force`: RADV has no
++//! queue for transfers alone, so vkd3d-proton gives our copy queues the few
++//! compute queues this one would be busy on. (GPU faults on compute queues were
++//! seen there with it on; that it is the cause is not shown.)
+ 
+ use std::sync::OnceLock;
+@@ -58,4 +63,6 @@ enum Mode {
+     Off,
+     On,
++    /// On, also where it is left out otherwise.
++    Forced,
+     /// On and off by turns, to compare the two in one run (the log says when).
+     ByTurns,
+@@ -66,4 +73,5 @@ fn mode() -> Mode {
+     *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_AWAKE").as_deref() {
+         Ok("1") => Mode::On,
++        Ok("force") => Mode::Forced,
+         Ok("turns") => Mode::ByTurns,
+         _ => Mode::Off,
+@@ -71,4 +79,18 @@ fn mode() -> Mode {
+ }
+ 
++/// Whether we run under Wine (its ntdll exports `wine_get_version`).
++fn on_wine() -> bool {
++    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
++    use windows::core::s;
++    // SAFETY: plain lookups in ntdll, always loaded.
++    unsafe { GetModuleHandleA(s!("ntdll.dll")).is_ok_and(|m| GetProcAddress(m, s!("wine_get_version")).is_some()) }
++}
++
++/// Left out: asked for plainly or by turns, where the copy queues share its
++/// queues.
++fn left_out(mode: Mode, wine: bool, amd: impl FnOnce() -> bool) -> bool {
++    matches!(mode, Mode::On | Mode::ByTurns) && wine && amd()
++}
++
+ /// A submission of the title's goes to `device`'s drawing queue.
+ pub(super) fn sent(device: &ID3D12Device) {
+@@ -76,4 +98,14 @@ pub(super) fn sent(device: &ID3D12Device) {
+         return;
+     }
++    static LEFT_OUT: OnceLock<bool> = OnceLock::new();
++    if *LEFT_OUT.get_or_init(|| {
++        let out = left_out(mode(), on_wine(), || crate::indirect::amd(device));
++        if out {
++            tracing::info!("the card is not kept awake under Wine on this card (VICTORY_CARD_AWAKE=force: it is)");
++        }
++        out
++    }) {
++        return;
++    }
+     let now = now_ms();
+     let before = LAST.swap(now + 1, Ordering::Relaxed);
+@@ -209,4 +241,17 @@ mod tests {
+     use super::*;
+ 
++    /// Left out only where its queue is the copy queues' too, and never if
++    /// forced.
++    #[test]
++    fn left_out_under_wine_on_amd_cards() {
++        for mode in [Mode::On, Mode::ByTurns] {
++            assert!(left_out(mode, true, || true));
++            assert!(!left_out(mode, true, || false));
++            assert!(!left_out(mode, false, || true));
++        }
++        assert!(!left_out(Mode::Forced, true, || true));
++        assert!(!left_out(Mode::Off, true, || true));
++    }
++
+     /// Card memory the CPU maps holds what the CPU wrote, with the card kept
+     /// awake meanwhile; the thread ends when it is let go.
