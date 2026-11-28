@@ -282,9 +282,11 @@ pub fn recommend(hw: &Hardware, os: Os, last_run_failed: bool) -> Recommendation
 
     let threads = hw.cpu.threads.max(1);
     let shader_jobs = threads.min((ram_gb as usize / 3).max(1)).min(if os == Os::Linux { 8 } else { threads }).max(1);
-    // Linux: one worker lets vkd3d-proton keep its pipeline cache (HANDOFF).
     let warm_jobs = match os {
-        Os::Linux => 1,
+        // Several workers lose most of vkd3d-proton's own cache (a little more
+        // work in the game), but Mesa's keeps what they make: 8 took a fifth
+        // of one worker's time.
+        Os::Linux => (threads / 2).min(ram_gb as usize / 3).clamp(1, 8),
         Os::Windows => (threads * 2 / 3).min((ram_gb.saturating_sub(16) / 3) as usize).max(1),
     };
     notes.sort_by(|a, b| b.level.cmp(&a.level));
@@ -435,8 +437,18 @@ mod tests {
         assert_eq!(r.tuning.card_buffers_min_kb, 64);
         assert_eq!(r.tuning.window_max, Some((1920, 1080)));
         assert!(r.tuning.preload_pipelines && !r.tuning.safe && !r.tuning.ray_tracing);
-        assert_eq!(r.warm_jobs, 1);
+        assert_eq!(r.warm_jobs, 8);
         assert!(r.notes.iter().all(|n| n.level < Level::Warn), "{:?}", r.notes);
+    }
+
+    #[test]
+    fn linux_warm_up_workers_follow_threads_and_memory() {
+        let mut hw = pc(24, 24, 12, 64);
+        assert_eq!(recommend(&hw, Os::Linux, false).warm_jobs, 4);
+        hw.cpu.threads = 4;
+        assert_eq!(recommend(&hw, Os::Linux, false).warm_jobs, 2);
+        hw.cpu.threads = 1;
+        assert_eq!(recommend(&hw, Os::Linux, false).warm_jobs, 1);
     }
 
     #[test]

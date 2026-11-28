@@ -683,6 +683,9 @@ impl Launch {
             c.env("VKD3D_CONFIG", "no_upload_hvv")
                 .env("VKD3D_DEBUG", if quiet { "err" } else { "warn" })
                 .env("MESA_SHADER_CACHE_DIR", &d.mesa)
+                // Mesa's 1 GB default is near one full warm-up, and the engines
+                // share the folder: past the limit it drops warmed pipelines.
+                .env("MESA_SHADER_CACHE_MAX_SIZE", "4G")
                 .env("MALLOC_ARENA_MAX", "4");
             (c, wine_path(&self.dump), wine_path(&d.cache), wine_path(&d.data))
         };

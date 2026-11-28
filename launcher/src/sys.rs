@@ -230,6 +230,7 @@ mod imp {
         name.into()
     }
 
+    #[cfg(not(target_os = "linux"))]
     pub fn kill_tree(pid: u32) {
         let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
     }

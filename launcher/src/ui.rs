@@ -380,13 +380,19 @@ impl eframe::App for App {
         })) {
             self.show_quick_settings();
         }
-        let close_after_build = egui::Id::new("close-after-fork-build");
-        if ctx.input(|i| i.viewport().close_requested()) && let Some(job) = &self.fork_job {
+        let close_after_jobs = egui::Id::new("close-after-jobs");
+        let stopping = self.job.is_some() || self.fork_job.is_some();
+        if stopping && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.data_mut(|data| data.insert_temp(close_after_build, true));
-            job.cancel();
+            ctx.data_mut(|data| data.insert_temp(close_after_jobs, true));
+            if let Some(job) = &self.job {
+                job.cancel();
+            }
+            if let Some(job) = &self.fork_job {
+                job.cancel();
+            }
         }
-        if self.fork_job.is_none() && ctx.data_mut(|data| data.remove_temp::<bool>(close_after_build)) == Some(true) {
+        if !stopping && ctx.data_mut(|data| data.remove_temp::<bool>(close_after_jobs)) == Some(true) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         let busy = self.job.is_some() || self.fork_job.is_some() || self.prompts_job.is_some() || self.picker.is_some() || self.saves.searching() || self.saves.picker.is_some()
@@ -444,8 +450,6 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(job) = &self.job {
             job.cancel();
-            // Give the worker a moment to stop the game's processes.
-            std::thread::sleep(Duration::from_millis(800));
         }
         self.cfg.save(&self.dirs);
     }

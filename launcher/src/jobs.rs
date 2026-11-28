@@ -6,6 +6,8 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::{os::fd::AsRawFd, os::unix::process::CommandExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -386,13 +388,13 @@ impl Worker {
                     // Clear the previous play's status before Gamescope starts.
                     fs::write(path, "").map_err(|e| format!("creating {}: {e}", path.display()))?;
                 }
-                let result = self.command_end(&mut command, Some(&log), trace);
+                let result = self.command_end(&mut command, Some(&log), trace, true, status.as_deref());
                 if !quick && matches!(result, Ok(CommandEnd::Stopped)) && log_has_present(&log) {
                     self.frames.lock().unwrap().presented = true;
                 }
                 let used_gamescope = status.is_some();
                 let child_code = status.and_then(|path| {
-                    let code = fs::read_to_string(&path).ok().and_then(|text| text.trim().parse().ok());
+                    let code = gamescope_exit_code(&path);
                     let _ = fs::remove_file(path);
                     code
                 });
@@ -416,7 +418,7 @@ impl Worker {
     }
 
     fn command(&self, c: &mut Command, log: Option<&Path>) -> Result<(), String> {
-        match self.command_end(c, log, false)? {
+        match self.command_end(c, log, false, false, None)? {
             CommandEnd::Exited(0) | CommandEnd::FirstFrame => Ok(()),
             CommandEnd::Exited(code) => Err(format!("ended with code {code}")),
             CommandEnd::Stopped => Err("stopped".into()),
@@ -424,15 +426,26 @@ impl Worker {
     }
 
     fn stop_child(&self, child: &mut std::process::Child) {
+        #[cfg(target_os = "linux")]
+        // SAFETY: this command was started in its own process group.
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
+        #[cfg(not(target_os = "linux"))]
         crate::sys::kill_tree(child.id());
         let _ = child.kill();
-        if let Some(server) = self.plan.launch.wineserver() {
-            // Stop Wine's processes in this launcher's prefix before draining output.
-            let mut command = Command::new(server);
-            command.arg("-k");
-            self.plan.launch.wine_env(&mut command);
-            let _ = command.status();
+        let _ = child.wait();
+    }
+
+    fn stop_wine(&self) {
+        let Some(server) = self.plan.launch.wineserver() else { return };
+        let mut command = Command::new(server);
+        command.arg("-k").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        self.plan.launch.wine_env(&mut command);
+        let Ok(mut child) = command.spawn() else { return };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
         }
+        let _ = child.kill();
         let _ = child.wait();
     }
 
@@ -447,29 +460,42 @@ impl Worker {
 
     /// Runs `c` with its output sent to the window (and `log`), until it
     /// ends or the job is cancelled.
-    fn command_end(&self, c: &mut Command, log: Option<&Path>, trace: bool) -> Result<CommandEnd, String> {
+    fn command_end(&self, c: &mut Command, log: Option<&Path>, trace: bool, playing: bool, gamescope_exit: Option<&Path>) -> Result<CommandEnd, String> {
         let file = match log {
             Some(p) => Some(Arc::new(Mutex::new(fs::File::create(p).map_err(|e| e.to_string())?))),
             None => None,
         };
         let began = Instant::now();
+        #[cfg(target_os = "linux")]
+        c.process_group(0);
         let mut child = c
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("cannot start {:?}: {e}", c.get_program()))?;
+        #[cfg(target_os = "linux")]
+        for fd in [child.stdout.as_ref().unwrap().as_raw_fd(), child.stderr.as_ref().unwrap().as_raw_fd()] {
+            if let Err(error) = nonblocking(fd) {
+                self.stop_child(&mut child);
+                self.stop_wine();
+                return Err(format!("Reading command output: {error}"));
+            }
+        }
         let pipes: [Option<Box<dyn Read + Send>>; 2] =
             [child.stdout.take().map(|p| Box::new(p) as _), child.stderr.take().map(|p| Box::new(p) as _)];
+        let finished = Arc::new(AtomicBool::new(false));
         let readers: Vec<_> = pipes
             .into_iter()
             .flatten()
             .map(|pipe| {
                 let (tx, file) = (self.tx.clone(), file.clone());
                 let frames = trace.then(|| self.frames.clone());
-                std::thread::spawn(move || read_lines(pipe, &tx, file.as_deref(), frames.as_deref(), began))
+                let finished = finished.clone();
+                std::thread::spawn(move || read_lines(pipe, &tx, file.as_deref(), frames.as_deref(), began, &finished))
             })
             .collect();
+        let mut game_exited_at = None;
         let result = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(CommandEnd::Exited(status.code().unwrap_or(-1))),
@@ -478,6 +504,12 @@ impl Worker {
                     self.stop_child(&mut child);
                     break Err(error.to_string());
                 }
+            }
+            if let Some(code) = gamescope_exit.and_then(gamescope_exit_code)
+                && game_exited_at.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(1)
+            {
+                self.stop_child(&mut child);
+                break Ok(CommandEnd::Exited(code));
             }
             if self.cancel.load(Ordering::Relaxed) {
                 self.say("stopping...");
@@ -500,6 +532,10 @@ impl Worker {
             std::thread::sleep(Duration::from_millis(100));
         };
         let stopped = Instant::now();
+        if playing || !matches!(result, Ok(CommandEnd::Exited(_))) {
+            self.stop_wine();
+        }
+        finished.store(true, Ordering::Release);
         for r in readers {
             let _ = r.join();
         }
@@ -509,6 +545,21 @@ impl Worker {
         self.say(format!("({:.0} s)", began.elapsed().as_secs_f64()));
         result
     }
+}
+
+fn gamescope_exit_code(path: &Path) -> Option<i32> {
+    let text = fs::read_to_string(path).ok()?;
+    text.strip_suffix('\n')?.trim().parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: the child pipe owns this open descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Normal play writes periodic frame summaries instead of per-frame trace events.
@@ -524,10 +575,26 @@ fn frame_summary(line: &str) -> bool {
 }
 
 /// Lines end at `\n` or `\r` (the progress bars redraw with `\r`).
-fn read_lines(mut pipe: Box<dyn Read + Send>, tx: &Sender<Msg>, file: Option<&Mutex<fs::File>>, frames: Option<&Mutex<Frames>>, began: Instant) {
+fn read_lines(mut pipe: Box<dyn Read + Send>, tx: &Sender<Msg>, file: Option<&Mutex<fs::File>>, frames: Option<&Mutex<Frames>>, began: Instant, finished: &AtomicBool) {
     let mut buffer = [0u8; 8192];
     let mut line = Vec::new();
-    while let Ok(n @ 1..) = pipe.read(&mut buffer) {
+    let mut drain_deadline = None;
+    loop {
+        // Wine helpers can inherit the pipes and keep them open after the game exits.
+        let done = finished.load(Ordering::Acquire);
+        if done && Instant::now() >= *drain_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(250)) {
+            break;
+        }
+        let n = match pipe.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && !done => {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Err(_) => break,
+        };
         if frames.is_none() && let Some(f) = file
             && let Ok(mut f) = f.lock()
         {
@@ -575,12 +642,42 @@ fn send_line(tx: &Sender<Msg>, line: &str) {
     if let Some((label, done, total)) = progress(line) {
         let _ = tx.send(Msg::Progress { label, done, total });
     } else {
+        // The total comes in a line the log keeps; show the bar from the start.
+        if let Some(total) = warm_total(line) {
+            let _ = tx.send(Msg::Progress { label: WARM_LABEL.into(), done: 0, total });
+        }
         let _ = tx.send(Msg::Line(line.to_owned()));
     }
 }
 
+const WARM_LABEL: &str = "Host pipelines";
+
+/// `83556 pipelines known, ... ; 68236 to make, 1 processes` (`victory warm`).
+fn warm_total(line: &str) -> Option<usize> {
+    let (before, _) = line.split_once(" to make, ")?;
+    let (known, total) = before.rsplit_once("; ")?;
+    known.contains(" pipelines known, ").then(|| total.parse().ok())?
+}
+
+/// `1000 of 68236, 65 s`: forks whose `victory warm` draws no bar.
+fn warm_count(line: &str) -> Option<(String, usize, usize)> {
+    let (count, seconds) = line.trim().strip_suffix(" s")?.split_once(", ")?;
+    let (done, total) = count.split_once(" of ")?;
+    let (done, total, seconds): (usize, usize, u64) = (done.parse().ok()?, total.parse().ok()?, seconds.parse().ok()?);
+    let mut label = WARM_LABEL.to_owned();
+    if done > 0 && done < total {
+        // At the average rate so far.
+        let minutes = (seconds * (total - done) as u64).div_ceil(done as u64 * 60);
+        label = format!("{label}, about {minutes} min left");
+    }
+    Some((label, done, total))
+}
+
 /// `Host pipelines [######------]    120/1498` (apps/victory/src/progress.rs).
 pub fn progress(line: &str) -> Option<(String, usize, usize)> {
+    if let Some(count) = warm_count(line) {
+        return Some(count);
+    }
     let open = line.find(" [")?;
     let close = line[open..].find(']')? + open;
     let (done, total) = line[close + 1..].trim().split_once('/')?;
@@ -604,6 +701,18 @@ mod tests {
         assert_eq!(progress("Shaders [------------------------]      0/25689"), Some(("Shaders".into(), 0, 25689)));
         assert_eq!(progress("warn [x] 1/2"), None);
         assert_eq!(progress("plain text"), None);
+    }
+
+    #[test]
+    fn warm_up_counts_are_progress() {
+        let (tx, rx) = mpsc::channel();
+        send_line(&tx, "83556 pipelines known, 15320 made before (a7ed9d827ade596c), 0 bad; 68236 to make, 1 processes");
+        assert!(matches!(rx.try_recv(), Ok(Msg::Progress { done: 0, total: 68236, .. })));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Line(_))));
+        assert_eq!(progress("17000 of 68236, 716 s"), Some(("Host pipelines, about 36 min left".into(), 17000, 68236)));
+        assert_eq!(progress("2000 of 2000, 60 s"), Some(("Host pipelines".into(), 2000, 2000)));
+        assert_eq!(progress("68236 made in 2400 s (0 have no host pipeline)"), None);
+        assert_eq!(progress("1 of 2 files, 3 s"), None);
     }
 
     #[test]
@@ -679,11 +788,27 @@ mod tests {
                       VK_ERROR_DEVICE_LOST\n";
         let (tx, rx) = mpsc::channel();
         let frames = Mutex::new(Frames::default());
-        read_lines(Box::new(std::io::Cursor::new(input)), &tx, None, Some(&frames), Instant::now());
+        read_lines(Box::new(std::io::Cursor::new(input)), &tx, None, Some(&frames), Instant::now(), &AtomicBool::new(true));
         assert!(frames.lock().unwrap().presented);
         assert!(matches!(rx.try_recv(), Ok(Msg::FirstFrame(_))));
         assert!(matches!(rx.try_recv(), Ok(Msg::Line(line)) if line == "VK_ERROR_DEVICE_LOST"));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn log_drain_finishes_when_a_descendant_keeps_the_pipe_open() {
+        use std::os::unix::net::UnixStream;
+
+        let (pipe, mut inherited_writer) = UnixStream::pair().unwrap();
+        nonblocking(pipe.as_raw_fd()).unwrap();
+        inherited_writer.write_all(b"last line\n").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let began = Instant::now();
+        read_lines(Box::new(pipe), &tx, None, None, began, &AtomicBool::new(true));
+        assert!(began.elapsed() < Duration::from_secs(1));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Line(line)) if line == "last line"));
+        drop(inherited_writer);
     }
 
     #[test]
